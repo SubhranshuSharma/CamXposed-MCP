@@ -433,7 +433,18 @@ def frames_differ(img_bytes1: Optional[bytes], img_bytes2: Optional[bytes]) -> b
 class GeminiCameraMicCapture:
     """Captures RTSP microphone audio, downsamples to 16kHz PCM mono, and runs Silero VAD."""
 
-    def __init__(self, rtsp_url: str, on_speech=None, on_speech_ended=None):
+    def __init__(
+        self,
+        rtsp_url: str,
+        on_speech=None,
+        on_speech_ended=None,
+        vad_threshold: float = 0.55,
+        vad_barge_threshold: float = 0.78,
+        vad_silence_s: float = 1.8,
+        consecutive_frames: int = 3,
+        preamp_gain: float = 1.8,
+        is_speaker_active_fn=None
+    ):
         self.rtsp_url = rtsp_url
         self.on_speech = on_speech
         self.on_speech_ended = on_speech_ended
@@ -443,8 +454,15 @@ class GeminiCameraMicCapture:
         self.vad = SileroVAD()
         self.speech_active = False
         self.last_speech_time = 0.0
-        self.vad_silence_s = float(os.getenv("CAMXPOSED_VAD_SILENCE_S", "1.8"))
-        self.vad_threshold = float(os.getenv("CAMXPOSED_VAD_THRESHOLD", "0.35"))
+
+        # Configurable VAD Knobs
+        self.vad_threshold = float(os.getenv("CAMXPOSED_VAD_THRESHOLD", str(vad_threshold)))
+        self.vad_barge_threshold = float(os.getenv("CAMXPOSED_VAD_BARGE_THRESHOLD", str(vad_barge_threshold)))
+        self.vad_silence_s = float(os.getenv("CAMXPOSED_VAD_SILENCE_S", str(vad_silence_s)))
+        self.consecutive_frames = int(os.getenv("CAMXPOSED_VAD_CONSECUTIVE_FRAMES", str(consecutive_frames)))
+        self.preamp_gain = float(os.getenv("CAMXPOSED_MIC_PREAMP", str(preamp_gain)))
+        self.is_speaker_active_fn = is_speaker_active_fn
+
         self.reader_thread = threading.Thread(
             target=self._rtsp_worker, daemon=True, name="gemini-mic-capture"
         )
@@ -471,7 +489,11 @@ class GeminiCameraMicCapture:
                 vad_buf = bytearray()
                 consecutive_speech = 0
 
-                logger.info("RTSP microphone capture active (16kHz PCM streaming).")
+                logger.info(
+                    f"RTSP microphone capture active (16kHz PCM streaming). "
+                    f"VAD knobs: idle_thresh={self.vad_threshold:.2f}, barge_thresh={self.vad_barge_threshold:.2f}, "
+                    f"min_frames={self.consecutive_frames}, preamp={self.preamp_gain:.1f}x"
+                )
                 for frame in container.decode(audio_stream):
                     if not self.running:
                         break
@@ -479,16 +501,21 @@ class GeminiCameraMicCapture:
                     if not raw_s16:
                         continue
 
-                    # Preamp boost 2.8x
-                    try:
-                        raw_s16 = audioop.mul(raw_s16, 2, 2.8)
-                    except Exception:
-                        pass
+                    # Preamp boost (tunable, default 1.8x)
+                    if self.preamp_gain != 1.0:
+                        try:
+                            raw_s16 = audioop.mul(raw_s16, 2, self.preamp_gain)
+                        except Exception:
+                            pass
 
                     # Resample 8000Hz (camera mic) -> 16000Hz (Gemini Live native input)
                     pcm_16k, resampler_state = audioop.ratecv(
                         raw_s16, 2, 1, 8000, 16000, resampler_state
                     )
+
+                    # Dynamic threshold: require higher probability if speaker is actively playing (room echo rejection)
+                    speaker_playing = bool(self.is_speaker_active_fn and self.is_speaker_active_fn())
+                    current_threshold = self.vad_barge_threshold if speaker_playing else self.vad_threshold
 
                     # Feed Silero VAD (512 samples = 1024 bytes at 16kHz)
                     vad_buf.extend(pcm_16k)
@@ -499,16 +526,20 @@ class GeminiCameraMicCapture:
                         del vad_buf[:1024]
                         samples = np.frombuffer(chunk_bytes, dtype=np.int16).astype(np.float32) / 32768.0
                         speech_prob = self.vad.speech_probability(samples)
-                        if speech_prob >= self.vad_threshold:
+                        if speech_prob >= current_threshold:
                             is_speech_chunk = True
 
                     now = time.monotonic()
                     if is_speech_chunk:
                         consecutive_speech += 1
                         self.last_speech_time = now
-                        if not self.speech_active and consecutive_speech >= 1:
+                        if not self.speech_active and consecutive_speech >= self.consecutive_frames:
                             self.speech_active = True
-                            logger.info(f"[VAD] User speech started (prob={speech_prob:.2f})")
+                            state_desc = "during_speaker" if speaker_playing else "idle_room"
+                            logger.info(
+                                f"[VAD] User speech started ({state_desc}, prob={speech_prob:.2f} >= {current_threshold:.2f}, "
+                                f"frames={consecutive_speech})"
+                            )
                             if self.on_speech:
                                 self.on_speech(speech_prob)
                     else:
@@ -561,7 +592,15 @@ class GeminiCameraSpeaker:
         self.queue = bytearray()
         self.resampler_state = None
         self.is_playing = False
+        self.last_sent_time = 0.0
         self.stream_task: Optional[asyncio.Task] = None
+
+    def is_actively_playing(self, cooldown_s: float = 0.35) -> bool:
+        """Returns True if speaker is transmitting audio or has played audio within cooldown_s."""
+        with self.lock:
+            if self.is_playing or len(self.queue) > 0:
+                return True
+        return (time.time() - self.last_sent_time) < cooldown_s
 
     def _ensure_socket(self) -> bool:
         if self.socket:
@@ -610,6 +649,7 @@ class GeminiCameraSpeaker:
             alaw_8k = audioop.lin2alaw(pcm_8k, 2)
             with self.lock:
                 self.queue.extend(alaw_8k)
+                self.is_playing = True
         except Exception as e:
             logger.warning(f"Audio conversion error: {e}")
 
@@ -621,6 +661,9 @@ class GeminiCameraSpeaker:
                 if len(self.queue) >= 160:
                     chunk = bytes(self.queue[:160])
                     del self.queue[:160]
+                    self.is_playing = True
+                elif len(self.queue) == 0:
+                    self.is_playing = False
 
             if chunk:
                 if not self.socket:
@@ -632,6 +675,7 @@ class GeminiCameraSpeaker:
 
                 try:
                     self.socket.sendall(chunk)
+                    self.last_sent_time = time.time()
                 except Exception as e:
                     logger.warning(f"Speaker send error: {e}; releasing socket")
                     self.stop_playback("send_error")
@@ -639,7 +683,7 @@ class GeminiCameraSpeaker:
                 await asyncio.sleep(0.019)  # Paced for 20ms playback
             else:
                 # If buffer empty and was playing, check if we should release socket
-                if self.socket and not self.is_playing:
+                if self.socket and not self.is_playing and (time.time() - self.last_sent_time > 0.5):
                     self.stop_playback("silence")
                 await asyncio.sleep(0.02)
 
@@ -1045,7 +1089,12 @@ class GeminiLiveBridge:
         api_key: str,
         live_model: str = GEMINI_LIVE_MODEL,
         voice_name: str = GEMINI_VOICE,
-        inactivity_timeout_s: float = INACTIVITY_TIMEOUT_S
+        inactivity_timeout_s: float = INACTIVITY_TIMEOUT_S,
+        vad_threshold: float = 0.55,
+        vad_barge_threshold: float = 0.78,
+        vad_silence_s: float = 1.8,
+        vad_consecutive_frames: int = 3,
+        mic_preamp: float = 1.8
     ):
         self.camera_ip = camera_ip
         self.cam = resolve_camera(camera_ip)
@@ -1053,6 +1102,11 @@ class GeminiLiveBridge:
         self.live_model = live_model
         self.voice_name = voice_name
         self.inactivity_timeout_s = inactivity_timeout_s
+        self.vad_threshold = vad_threshold
+        self.vad_barge_threshold = vad_barge_threshold
+        self.vad_silence_s = vad_silence_s
+        self.vad_consecutive_frames = vad_consecutive_frames
+        self.mic_preamp = mic_preamp
 
         self.candidate_keys = load_all_candidate_gemini_keys()
         self.client = genai.Client(api_key=self.api_key)
@@ -1290,13 +1344,20 @@ class GeminiLiveBridge:
         pwd = self.cam.password or ""
         rtsp_url = f"rtsp://{user}:{pwd}@{self.camera_ip}:554/ch0_0.264"
 
+        self.speaker = GeminiCameraSpeaker(camera_ip=self.camera_ip)
+        asyncio.create_task(self.speaker.playback_loop())
+
         self.mic = GeminiCameraMicCapture(
             rtsp_url=rtsp_url,
             on_speech=self._on_speech_onset,
-            on_speech_ended=self._on_speech_ended
+            on_speech_ended=self._on_speech_ended,
+            vad_threshold=self.vad_threshold,
+            vad_barge_threshold=self.vad_barge_threshold,
+            vad_silence_s=self.vad_silence_s,
+            consecutive_frames=self.vad_consecutive_frames,
+            preamp_gain=self.mic_preamp,
+            is_speaker_active_fn=lambda: bool(self.speaker and self.speaker.is_actively_playing(0.35))
         )
-        self.speaker = GeminiCameraSpeaker(camera_ip=self.camera_ip)
-        asyncio.create_task(self.speaker.playback_loop())
 
         tools = self._setup_tool_declarations()
         config = types.LiveConnectConfig(
@@ -1397,6 +1458,16 @@ def main():
     parser.add_argument("--live-model", default=GEMINI_LIVE_MODEL, help="Gemini Live model name")
     parser.add_argument("--chat-model", default=GEMINI_CHAT_MODEL, help="Gemini Chat model name for subagent")
     parser.add_argument("--voice", default=GEMINI_VOICE, help="Gemini voice name (e.g. Puck, Charon, Aoede)")
+    parser.add_argument("--vad-threshold", type=float, default=0.55,
+                        help="Silero VAD threshold when room is quiet (default: 0.55)")
+    parser.add_argument("--vad-barge-threshold", type=float, default=0.78,
+                        help="Silero VAD threshold while speaker is actively playing (default: 0.78)")
+    parser.add_argument("--vad-silence-s", type=float, default=1.8,
+                        help="Silence duration in seconds before user turn ends (default: 1.8)")
+    parser.add_argument("--vad-consecutive-frames", type=int, default=3,
+                        help="Consecutive 32ms frames required to declare speech onset (default: 3 frames = 96ms)")
+    parser.add_argument("--mic-preamp", type=float, default=1.8,
+                        help="RTSP microphone software gain multiplier (default: 1.8)")
     args = parser.parse_args()
 
     camera_ip = args.camera_ip
@@ -1408,7 +1479,12 @@ def main():
         camera_ip=camera_ip,
         api_key=api_key,
         live_model=args.live_model,
-        voice_name=args.voice
+        voice_name=args.voice,
+        vad_threshold=args.vad_threshold,
+        vad_barge_threshold=args.vad_barge_threshold,
+        vad_silence_s=args.vad_silence_s,
+        vad_consecutive_frames=args.vad_consecutive_frames,
+        mic_preamp=args.mic_preamp
     )
 
     sig_count = 0
