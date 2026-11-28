@@ -802,14 +802,16 @@ class GeminiSubagent:
                 step_count += 1
                 prompt = (
                     f"You are an autonomous visual search agent searching for '{target}' in this room snapshot ({context_desc}).\n"
-                    f"GOAL: Immediately STOP searching as soon as you find the first plausible match or candidate for '{target}'.\n"
-                    f"Examine this frame carefully. Is '{target}' (or any likely representation/match of it, even partial or at an angle) visible?\n"
-                    f"If there is any plausible match, set status to 'FOUND' immediately so the camera can halt scanning and center it in the middle 50% of the frame.\n"
-                    f"Respond strictly in valid JSON with fields:\n"
+                    f"OBJECTIVE: Stop scanning as soon as you find the first plausible match or candidate for '{target}'.\n"
+                    f"Carefully inspect the scene: check shelves, tables, desk tops, furniture, floor, background surfaces, wall alcoves, or decor.\n"
+                    f"If '{target}' (or any statue, idol, figurine, sculpture, carving, portrait, or similar item) is visible in this frame:\n"
+                    f"- Immediately set 'status' to 'FOUND' so the camera can halt and center it.\n"
+                    f"- Estimate its bounding box [ymin, xmin, ymax, xmax] in 0-1000 normalized coordinates.\n"
+                    f"If completely absent with no plausible match, set 'status' to 'NOT_FOUND'.\n\n"
+                    f"Output strictly valid JSON:\n"
                     f'{{"status": "FOUND" or "NOT_FOUND", '
-                    f'"details": "brief reason/location of the found entity, or what is in view if absent", '
-                    f'"box_2d": [ymin, xmin, ymax, xmax]}}\n'
-                    f"Where box_2d is [ymin, xmin, ymax, xmax] with normalized integers from 0 to 1000 bounding the target if FOUND (or [] if NOT_FOUND)."
+                    f'"details": "short explanation of the detected object and its position", '
+                    f'"box_2d": [ymin, xmin, ymax, xmax]}}'
                 )
                 candidate_models = ["gemini-3-flash-preview", self.model_name]
                 models_to_try = list(dict.fromkeys(candidate_models))
@@ -827,8 +829,8 @@ class GeminiSubagent:
                                     ],
                                     config=types.GenerateContentConfig(
                                         response_mime_type="application/json",
-                                        temperature=0.1,
-                                        max_output_tokens=256
+                                        temperature=0.2,
+                                        max_output_tokens=512
                                     )
                                 )
 
@@ -876,7 +878,7 @@ class GeminiSubagent:
                                 details = raw_text
                                 parsed_box = None
 
-                            logger.info(f"[Subagent] Step {step_count} ({context_desc}, {model}): status={status}, box={parsed_box} - {details[:90]}...")
+                            logger.info(f"[Subagent] Step {step_count} ({context_desc}, {model}): status={status}, box={parsed_box} | {details}")
                             if status == "FOUND":
                                 return True, details, parsed_box
                             return False, details, None
