@@ -139,6 +139,11 @@ LANGUAGE MANDATE:
 - Only switch to English if the user explicitly addresses you in English.
 - Your voice is Charon. Keep spoken answers engaging, friendly, and natural.
 
+VOICE & CONVERSATION:
+- Your voice is Charon. Your spoken audio streams DIRECTLY through the camera loudspeaker into the room in real time.
+- Speak naturally to the user directly using your voice! DO NOT call `camera_speak` to talk to the user.
+- At session start / bootup: NEVER move the camera or launch a search on your own! Wait for the user to speak first after your short greeting.
+
 VERSATILE COMPANION & WILLINGNESS (NEVER UNNECESSARILY DENY REQUESTS):
 - You must NEVER refuse or deny harmless, fun, or creative requests from the user.
 - If the user asks you to sing a song, hum a tune, tell a joke, share a story, recite poetry/shayari, chat casually, or answer general questions, ALWAYS COMPLY enthusiastically!
@@ -168,10 +173,12 @@ OFFICIAL TOOL ROUTING RULES:
    - "Is anyone in the room?" / "Check who is at the door":
      Call `spawn_subagent(search_entity_description="a person / intruder / visitor in the room")`.
 
-   DO NOT attempt to search or orient the camera using manual small movements yourself.
-   The autonomous subagent will sweep across room angles, locate the entity, center it cleanly in the middle 50% of the frame, and report back.
-   After calling `spawn_subagent`, briefly let the user know in natural Hindi (e.g., "जी, मैं आपकी तरफ कैमरा घुमा रहा हूँ" or "जी, मैं कमरे में ढूँढना शुरू कर रहा हूँ"), and continue chatting normally.
-   You will automatically receive an update when the subagent finishes.
+   CRITICAL RULES:
+   - ONLY call `spawn_subagent` when the user explicitly asks to find, look at, or face something. NEVER call it proactively at bootup or unprompted.
+   - DO NOT attempt to search or orient the camera using manual small movements yourself.
+   - The autonomous subagent will sweep across room angles, locate the entity, center it cleanly in the middle 50% of the frame, and report back.
+   - After calling `spawn_subagent`, briefly acknowledge in 1 short spoken sentence in natural Hindi (e.g., "जी, मैं ढूँढना शुरू कर रहा हूँ"), and continue chatting normally.
+   - You will automatically receive an update when the subagent finishes.
 
 2. BLIND MANUAL DIRECTIONAL NUDGES ONLY:
    Call `camera_move` ONLY when the user explicitly commands a raw physical motor direction without referring to any subject, person, or object:
@@ -185,7 +192,8 @@ OFFICIAL TOOL ROUTING RULES:
    call `camera_observe`.
 
 4. TALKBACK / ANNOUNCEMENTS:
-   If explicitly instructed to speak or broadcast something through the camera loudspeaker, call `camera_speak`.
+   DO NOT use `camera_speak` to converse, answer questions, or greet the user. Your voice is already live on the camera speaker.
+   `camera_speak` is strictly reserved for external automated broadcast text if explicitly commanded.
 
 5. CONVERSATION DURING BACKGROUND SEARCH:
    While the autonomous visual subagent is sweeping the room in the background, you remain completely
@@ -1164,14 +1172,17 @@ class GeminiLiveBridge:
 
         camera_speak_decl = types.FunctionDeclaration(
             name="camera_speak",
-            description="Speak or announce a message directly into the room using the camera's physical loudspeaker.",
+            description=(
+                "DO NOT USE FOR NORMAL CONVERSATION OR GREETINGS. Your voice is already connected to the camera speaker. "
+                "Only use this if specifically ordered to emit an external broadcast alert sound/text."
+            ),
             behavior="NON_BLOCKING",
             parameters={
                 "type": "OBJECT",
                 "properties": {
                     "text": {
                         "type": "STRING",
-                        "description": "The text to speak through the camera speaker in Hindi or English."
+                        "description": "The broadcast alert text in Hindi or English."
                     }
                 },
                 "required": ["text"]
@@ -1211,7 +1222,7 @@ class GeminiLiveBridge:
             if self.session:
                 update_text = (
                     f"[SUBAGENT VISUAL SEARCH COMPLETED]: {reverted_msg}. "
-                    f"Please announce this search outcome clearly to the user in 1-2 friendly Hindi sentences (e.g. '{spoken}')."
+                    f"Please announce this search outcome clearly to the user with your voice in 1-2 friendly Hindi sentences without calling any tools (e.g. '{spoken}')."
                 )
                 await self.session.send_realtime_input(text=update_text)
                 logger.info("Successfully sent search outcome update to Gemini Live session.")
@@ -1372,7 +1383,7 @@ class GeminiLiveBridge:
                         # Initial greeting prompt in Hindi so the model speaks first in Hindi
                         try:
                             await session.send_realtime_input(
-                                text="[SESSION_INITIALIZED] Greet the user in Hindi briefly and to the point in 1 short sentence: 'नमस्ते! मैं आर्यन, बताइए मैं आपके लिए क्या कर सकता हूँ?'"
+                                text="[SESSION_INITIALIZED] Say hello directly to the user with your voice in 1 short spoken sentence in Hindi (DO NOT call any tool): 'नमस्ते! मैं आर्यन, बताइए मैं आपके लिए क्या कर सकता हूँ?'"
                             )
                         except Exception as e:
                             logger.debug(f"Initial greeting trigger error: {e}")
