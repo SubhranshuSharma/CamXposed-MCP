@@ -152,11 +152,12 @@ LIVE_SYSTEM_INSTRUCTION = """
 
 टूल और कैमरा नियंत्रण के नियम:
 1. किसी चीज़ या व्यक्ति को ढूँढना या उसकी तरफ कैमरा करना (spawn_subagent):
-   जब भी उपयोगकर्ता किसी व्यक्ति या वस्तु को ढूँढने, उसकी तरफ देखने या मुड़ने को कहे, तो आपको तुरंत `spawn_subagent` टूल कॉल करना है:
-   - "मेरी तरफ घूमो" / "मुझ पर कैमरा करो" / "मुझे देखो":
+   जब भी उपयोगकर्ता किसी व्यक्ति या वस्तु को ढूँढने, उसकी तरफ देखने या मुड़ने को कहे, तो आपको तुरंत `spawn_subagent` टूल कॉल करना है।
+   महत्वपूर्ण - विशिष्ट विवरण (SPECIFIC DETAILS MANDATE):
+   - उपयोगकर्ता ने जिस वस्तु या व्यक्ति के बारे में जो भी विशिष्ट जानकारी दी है (जैसे "Ganesh ji statue", "blue water bottle", "wooden chair", "reading glasses"), उसे पूरा और सटीक विवरण `search_entity_description` में पास करें।
+   - कभी भी विवरण को सामान्य या छोटा न करें (जैसे केवल "statue" या "object" न कहें; बल्कि "Ganesh ji statue (मूर्ति/प्रतिमा)" कहें)।
+   - यदि उपयोगकर्ता कहे "मेरी तरफ घूमो" / "मुझ पर कैमरा करो" / "मुझे देखो":
      कैमरे को नहीं पता कि कमरे में उपयोगकर्ता कहाँ बैठा है, इसलिए समझदारी से `spawn_subagent(search_entity_description="a person / man in the room (the user talking)")` कॉल करें।
-   - "सामान ढूँढो" (जैसे चाबी, चश्मा, फोन, लैपटॉप):
-     `spawn_subagent(search_entity_description="keys / laptop / etc.")` कॉल करें।
    - नियम: बूटअप पर या बिना पूछे खुद से यह टूल कभी न चलाएँ। केवल उपयोगकर्ता के कहने पर ही चलाएँ। टूल चलाने के बाद एक छोटे वाक्य में हिन्दी में बता दें (जैसे "जी, मैं ढूँढना शुरू कर रहा हूँ")।
    - सबएजेंट कमरे में घूमकर उस वस्तु को बीच में ले आएगा और आपको परिणाम देगा।
 
@@ -803,14 +804,14 @@ class GeminiSubagent:
                 prompt = (
                     f"You are an autonomous visual search agent searching for '{target}' in this room snapshot ({context_desc}).\n"
                     f"OBJECTIVE: Stop scanning as soon as you find the first plausible match or candidate for '{target}'.\n"
-                    f"Carefully inspect the scene: check shelves, tables, desk tops, furniture, floor, background surfaces, wall alcoves, or decor.\n"
-                    f"If '{target}' (or any statue, idol, figurine, sculpture, carving, portrait, or similar item) is visible in this frame:\n"
-                    f"- Immediately set 'status' to 'FOUND' so the camera can halt and center it.\n"
+                    f"Carefully inspect all surfaces, tables, desks, furniture, background, and objects in view.\n"
+                    f"If '{target}' (or any plausible match or candidate for it) is visible in this frame:\n"
+                    f"- Immediately set 'status' to 'FOUND' so the camera can halt scanning and center it.\n"
                     f"- Estimate its bounding box [ymin, xmin, ymax, xmax] in 0-1000 normalized coordinates.\n"
                     f"If completely absent with no plausible match, set 'status' to 'NOT_FOUND'.\n\n"
                     f"Output strictly valid JSON:\n"
                     f'{{"status": "FOUND" or "NOT_FOUND", '
-                    f'"details": "short explanation of the detected object and its position", '
+                    f'"details": "short explanation of the detected target and its location, or what is in view if absent", '
                     f'"box_2d": [ymin, xmin, ymax, xmax]}}'
                 )
                 candidate_models = ["gemini-3-flash-preview", self.model_name]
