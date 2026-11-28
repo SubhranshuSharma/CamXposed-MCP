@@ -1112,7 +1112,7 @@ class GeminiLiveBridge:
         vad_barge_threshold: float = 0.78,
         vad_silence_s: float = 1.8,
         vad_consecutive_frames: int = 3,
-        mic_preamp: float = 2.5
+        mic_preamp: float = 2.0
     ):
         self.camera_ip = camera_ip
         self.cam = resolve_camera(camera_ip)
@@ -1484,8 +1484,8 @@ def main():
                         help="Silence duration in seconds before user turn ends (default: 1.8)")
     parser.add_argument("--vad-consecutive-frames", type=int, default=3,
                         help="Consecutive 32ms frames required to declare speech onset (default: 3 frames = 96ms)")
-    parser.add_argument("--mic-preamp", type=float, default=2.5,
-                        help="RTSP microphone software gain multiplier (default: 2.5)")
+    parser.add_argument("--mic-preamp", type=float, default=2.0,
+                        help="RTSP microphone software gain multiplier (default: 2.0)")
     args = parser.parse_args()
 
     camera_ip = args.camera_ip
