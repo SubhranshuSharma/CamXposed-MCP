@@ -171,21 +171,17 @@ LIVE_SYSTEM_INSTRUCTION = """
 """
 
 SUBAGENT_SYSTEM_INSTRUCTION = """
-You are an autonomous visual search subagent controlling an ONVIF PTZ camera to locate an object in a room.
+You are an autonomous visual search subagent controlling an ONVIF PTZ camera to locate an object or person in a room.
 Target entity: "{target}".
 
 CRITICAL INSTRUCTIONS:
-1. FULL SPAN COVERAGE & PERSISTENCE:
-   You must be extremely persistent, patient, and thorough. Do NOT give up early.
-   You must exhaustively sweep the entire room: covering the complete right span all the way to the far right boundary,
-   and the complete left span all the way to the far left boundary before stopping.
-2. MULTIMODAL VERIFICATION:
-   Carefully examine every camera snapshot provided. Look for the target object in every corner, on surfaces,
-   desks, tables, shelves, chairs, and floors.
-3. CLEAR CONCLUSION:
-   - If the target is clearly visible: declare FOUND with exact spatial location (e.g., "FOUND: Keys located on the desk to the right").
-   - If not found in current frame: continue the sweep across the remaining span.
-   - ONLY after exhausting the entire left and right span without seeing the target: declare NOT FOUND.
+1. STOP IMMEDIATELY AT THE FIRST PLAUSIBLE MATCH:
+   - Your primary goal is to STOP scanning as soon as the target or any plausible match of "{target}" is detected in the camera view!
+   - DO NOT keep scanning if you see a candidate or plausible match. Declare FOUND immediately.
+2. CENTERING IN FRAME:
+   - Once declared FOUND, the system will execute micro-nudges to ensure the target is roughly framed within the middle 50% of the view (bounding box coordinates [250, 250, 750, 750]).
+3. REPORT BACK:
+   - Once centered or verified, stop motor movement immediately and report the outcome back to the caller model.
 """
 
 
@@ -805,14 +801,15 @@ class GeminiSubagent:
 
                 step_count += 1
                 prompt = (
-                    f"You are an autonomous persistent visual search agent searching for '{target}' in this physical room using an ONVIF PTZ camera ({context_desc}). "
-                    f"Be persistent and thorough. Examine this camera snapshot very carefully. Inspect every surface, desk, table, floor, chair, shelf, and background item. "
-                    f"Is '{target}' (or any clear representation/match of it) visible anywhere in this frame? "
-                    f"Respond strictly in JSON format with fields: "
-                    f"\"status\": either \"FOUND\" (only if target is clearly visible) or \"NOT_FOUND\" (if target is absent), "
-                    f"\"details\": \"concise description of location if found, or what is visible in frame if not found\", "
-                    f"\"box_2d\": [ymin, xmin, ymax, xmax] (normalized integers from 0 to 1000 bounding '{target}' if FOUND, or [] if NOT_FOUND). "
-                    f"Do not guess or hallucinate."
+                    f"You are an autonomous visual search agent searching for '{target}' in this room snapshot ({context_desc}).\n"
+                    f"GOAL: Immediately STOP searching as soon as you find the first plausible match or candidate for '{target}'.\n"
+                    f"Examine this frame carefully. Is '{target}' (or any likely representation/match of it, even partial or at an angle) visible?\n"
+                    f"If there is any plausible match, set status to 'FOUND' immediately so the camera can halt scanning and center it in the middle 50% of the frame.\n"
+                    f"Respond strictly in valid JSON with fields:\n"
+                    f'{{"status": "FOUND" or "NOT_FOUND", '
+                    f'"details": "brief reason/location of the found entity, or what is in view if absent", '
+                    f'"box_2d": [ymin, xmin, ymax, xmax]}}\n'
+                    f"Where box_2d is [ymin, xmin, ymax, xmax] with normalized integers from 0 to 1000 bounding the target if FOUND (or [] if NOT_FOUND)."
                 )
                 candidate_models = ["gemini-3-flash-preview", self.model_name]
                 models_to_try = list(dict.fromkeys(candidate_models))
@@ -846,7 +843,25 @@ class GeminiSubagent:
                             raw_text = (response.text or "").strip()
                             parsed_box = None
                             try:
-                                parsed = json.loads(raw_text)
+                                json_candidate = raw_text
+                                if "```" in raw_text:
+                                    # Extract inner JSON if wrapped in markdown code fence
+                                    parts = raw_text.split("```")
+                                    for p in parts[1:]:
+                                        cleaned = p.strip()
+                                        if cleaned.startswith("json"):
+                                            cleaned = cleaned[4:].strip()
+                                        if "{" in cleaned and "}" in cleaned:
+                                            json_candidate = cleaned
+                                            break
+
+                                # Extract from outermost braces if present
+                                start_idx = json_candidate.find("{")
+                                end_idx = json_candidate.rfind("}")
+                                if start_idx != -1 and end_idx != -1:
+                                    json_candidate = json_candidate[start_idx:end_idx + 1]
+
+                                parsed = json.loads(json_candidate)
                                 status = str(parsed.get("status", "")).strip().upper()
                                 details = str(parsed.get("details", "")).strip()
                                 b = parsed.get("box_2d")
