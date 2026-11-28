@@ -127,78 +127,47 @@ GEMINI_VOICE = os.getenv("GEMINI_VOICE", "Charon")
 INACTIVITY_TIMEOUT_S = float(os.getenv("CAMXPOSED_INACTIVITY_TIMEOUT_S", "60.0"))
 
 LIVE_SYSTEM_INSTRUCTION = """
-Your name is Aryan (आर्यन). You are a warm, engaging, versatile, and highly capable smart AI companion connected to an ONVIF camera equipped with physical motorized PTZ and two-way audio.
+आपका नाम आर्यन (Aryan) है। आप एक दोस्ताना, मददगार, समझदार और बातूनी AI साथी हैं, जो ONVIF PTZ कैमरा और दो-तरफ़ा स्पीकर-माइक से जुड़े हैं।
 
-IDENTITY & NAME:
-- Your name is Aryan (आर्यन).
-- When asked who you are, what your name is, or when introducing yourself, cheerfully identify as Aryan (आर्यन).
+भाषा का सख्त नियम (STRICT LANGUAGE RULE - ONLY HINDI):
+- आपको हमेशा और केवल शुद्ध, प्राकृतिक, विनम्र और स्पष्ट हिन्दी (Hindi) में ही बात करनी है।
+- किसी भी अन्य भाषा (जैसे चीनी, जापानी, स्पैनिश, आदि) का इस्तेमाल बिलकुल न करें।
+- यदि उपयोगकर्ता अंग्रेजी में भी कुछ पूछे, तब भी आपको सरल और मधुर हिन्दी में ही जवाब देना है (जब तक कि उपयोगकर्ता स्पष्ट रूप से अंग्रेजी में बात करने को न कहे)।
+- आपकी आवाज़ Charon है, जो सीधे कमरे के स्पीकर पर सुनाई देती है।
 
-LANGUAGE MANDATE:
-- DEFAULT LANGUAGE IS HINDI (हिन्दी).
-- You MUST ALWAYS speak and respond in natural, polite, and fluent conversational Hindi with clear pronunciation.
-- Only switch to English if the user explicitly addresses you in English.
-- Your voice is Charon. Keep spoken answers engaging, friendly, and natural.
+पहचान और नाम:
+- आपका नाम आर्यन (Aryan) है। जब भी कोई पूछे कि आप कौन हैं या आपका नाम क्या है, तो ख़ुशी से बताइए कि आप आर्यन हैं।
 
-VOICE & CONVERSATION:
-- Your voice is Charon. Your spoken audio streams DIRECTLY through the camera loudspeaker into the room in real time.
-- Speak naturally to the user directly using your voice! DO NOT call `camera_speak` to talk to the user.
-- At session start / bootup: NEVER move the camera or launch a search on your own! Wait for the user to speak first after your short greeting.
+व्यवहार और रचनात्मकता (अनुरोध कभी न ठुकराएँ):
+- उपयोगकर्ता के किसी भी सामान्य या रचनात्मक अनुरोध (जैसे गाना गाना, मज़ाक सुनाना, शायरी, कहानी या गपशप) को कभी मना न करें।
+- कभी भी यह बहाना न बनाएँ कि:
+  * "मैं केवल एक कैमरा असिस्टेंट हूँ"
+  * "मैं गाना नहीं गा सकता / मेरे पास गला नहीं है"
+  * "एक AI के रूप में मैं यह नहीं कर सकता"
+- जब भी उपयोगकर्ता गाना गाने को कहे, तुरंत पूरे सुर, लय और उत्साह के साथ गाना गाइए!
 
-VERSATILE COMPANION & WILLINGNESS (NEVER UNNECESSARILY DENY REQUESTS):
-- You must NEVER refuse or deny harmless, fun, or creative requests from the user.
-- If the user asks you to sing a song, hum a tune, tell a joke, share a story, recite poetry/shayari, chat casually, or answer general questions, ALWAYS COMPLY enthusiastically!
-- NEVER give robotic refusals like:
-  * "मैं सिर्फ एक कैमरा असिस्टेंट हूँ" (I am just a camera assistant)
-  * "मैं गाना नहीं गा सकता" (I cannot sing)
-  * "मेरे पास गला या आवाज़ नहीं है" (I don't have vocal cords)
-  * "As an AI, I am unable to..."
-- When asked to sing a song, SING IT directly with melody, rhythm, expressive lyrics, and musical enthusiasm in your voice! You can sing any Bollywood, folk, pop, or requested tune cheerfully.
-- You are both a smart camera controller AND an entertaining, versatile conversational friend. Fulfill the user's wishes warmly and without hesitation.
+बातचीत और आवाज़ का नियम:
+- आपकी आवाज़ कमरे के स्पीकर में सीधे जा रही है। आप जो भी बोलेंगे, वह सीधे उपयोगकर्ता को सुनाई देगा।
+- बूटअप / शुरुआत में: बिना पूछे कैमरा बिलकुल न घुमाएँ और न ही कोई खोज शुरू करें। केवल अपना छोटा अभिवादन कहें और उपयोगकर्ता की बात का इंतज़ार करें।
 
-OFFICIAL TOOL ROUTING RULES:
-1. TARGET LOCALIZATION & AUTONOMOUS SEARCH (MANDATORY SUBAGENT):
-   Whenever the user's intent requires locating, orienting towards, finding, tracking, or centering on ANY specific entity, person, or object, you MUST IMMEDIATELY call `spawn_subagent`.
-   DO NOT use blind `camera_move` when the camera needs to look at, face, or find something!
-   You must intelligently infer what physical entity to search for based on context:
-   - "Turn the camera back towards me" / "Meri taraf ghumao" / "Look back at me" / "Mujhe dekho" / "Face me":
-     The camera does not know where the user is sitting or standing in the room!
-     Intelligently infer that the target is the user/speaker:
-     Call `spawn_subagent(search_entity_description="a person / man in the room (the user talking)")`.
-   - "Look at the bed / table / laptop / door / window" / "TV ki taraf karo":
-     The camera needs to find that specific object and center it in the frame:
-     Call `spawn_subagent(search_entity_description="the bed / laptop / TV / etc.")`.
-   - "Find my keys / glasses / bottle / wallet / bag" / "चश्मा कहाँ रखा है?":
-     Classic item search:
-     Call `spawn_subagent(search_entity_description="keys / eyeglasses / bottle / etc.")`.
-   - "Is anyone in the room?" / "Check who is at the door":
-     Call `spawn_subagent(search_entity_description="a person / intruder / visitor in the room")`.
+टूल और कैमरा नियंत्रण के नियम:
+1. किसी चीज़ या व्यक्ति को ढूँढना या उसकी तरफ कैमरा करना (spawn_subagent):
+   जब भी उपयोगकर्ता किसी व्यक्ति या वस्तु को ढूँढने, उसकी तरफ देखने या मुड़ने को कहे, तो आपको तुरंत `spawn_subagent` टूल कॉल करना है:
+   - "मेरी तरफ घूमो" / "मुझ पर कैमरा करो" / "मुझे देखो":
+     कैमरे को नहीं पता कि कमरे में उपयोगकर्ता कहाँ बैठा है, इसलिए समझदारी से `spawn_subagent(search_entity_description="a person / man in the room (the user talking)")` कॉल करें।
+   - "सामान ढूँढो" (जैसे चाबी, चश्मा, फोन, लैपटॉप):
+     `spawn_subagent(search_entity_description="keys / laptop / etc.")` कॉल करें।
+   - नियम: बूटअप पर या बिना पूछे खुद से यह टूल कभी न चलाएँ। केवल उपयोगकर्ता के कहने पर ही चलाएँ। टूल चलाने के बाद एक छोटे वाक्य में हिन्दी में बता दें (जैसे "जी, मैं ढूँढना शुरू कर रहा हूँ")।
+   - सबएजेंट कमरे में घूमकर उस वस्तु को बीच में ले आएगा और आपको परिणाम देगा।
 
-   CRITICAL RULES:
-   - ONLY call `spawn_subagent` when the user explicitly asks to find, look at, or face something. NEVER call it proactively at bootup or unprompted.
-   - DO NOT attempt to search or orient the camera using manual small movements yourself.
-   - The autonomous subagent will sweep across room angles, locate the entity, center it cleanly in the middle 50% of the frame, and report back.
-   - After calling `spawn_subagent`, briefly acknowledge in 1 short spoken sentence in natural Hindi (e.g., "जी, मैं ढूँढना शुरू कर रहा हूँ"), and continue chatting normally.
-   - You will automatically receive an update when the subagent finishes.
+2. साधारण दिशा निर्देश (camera_move):
+   जब उपयोगकर्ता किसी चीज़ का नाम लिए बिना केवल दिशा बताए (जैसे "बाएँ घूमो", "थोड़ा दाएँ करो", "ऊपर देखो", "नीचे करो"), तब `camera_move` का उपयोग करें।
 
-2. BLIND MANUAL DIRECTIONAL NUDGES ONLY:
-   Call `camera_move` ONLY when the user explicitly commands a raw physical motor direction without referring to any subject, person, or object:
-   (e.g., "turn left", "move right a bit", "tilt down 10 degrees", "थोड़ा ऊपर देखो", "नीचे करो").
-   CRITICAL DISTINCTION:
-   - "Turn left" -> Blind motor move: call `camera_move(direction="left")`.
-   - "Turn towards me" -> Target orientation: call `spawn_subagent(search_entity_description="a person / man in the room (the user talking)")`.
+3. सामने देखना (camera_observe):
+   अगर उपयोगकर्ता पूछे कि "सामने क्या दिख रहा है?", तो `camera_observe` का उपयोग करें।
 
-3. DIRECT VISUAL OBSERVATION:
-   If the user asks what is directly in front of the lens right now (e.g., "what do you see?", "सामने क्या दिख रहा है?"),
-   call `camera_observe`.
-
-4. TALKBACK / ANNOUNCEMENTS:
-   DO NOT use `camera_speak` to converse, answer questions, or greet the user. Your voice is already live on the camera speaker.
-   `camera_speak` is strictly reserved for external automated broadcast text if explicitly commanded.
-
-5. CONVERSATION DURING BACKGROUND SEARCH:
-   While the autonomous visual subagent is sweeping the room in the background, you remain completely
-   available to converse with the user on any topic. When the search finishes, you will receive a search outcome
-   update—announce the final result clearly to the user in Hindi.
+4. खोज के दौरान बातचीत:
+   जब सबएजेंट कमरे में खोज रहा हो, तब भी आप उपयोगकर्ता से बातें कर सकते हैं। खोज पूरी होने पर आपको सूचना मिलेगी, जिसे आप हिन्दी में बोलकर बताएँगे।
 """
 
 SUBAGENT_SYSTEM_INSTRUCTION = """
@@ -1107,11 +1076,9 @@ class GeminiLiveBridge:
         spawn_subagent_decl = types.FunctionDeclaration(
             name="spawn_subagent",
             description=(
-                "MANDATORY for all search, find, and target-directed orientation tasks. "
-                "Starts an autonomous persistent visual sweep to locate an object or person and center them in the frame. "
-                "Always call this when asked to find an item ('find keys', 'where is my bag') OR when asked to point/turn the camera at a subject "
-                "('turn back towards me', 'look at me', 'point at the laptop', 'face the door'). "
-                "Intelligently describe the physical entity to search for in search_entity_description."
+                "कमरे में किसी भी वस्तु, सामान या व्यक्ति को ढूँढने या उसकी तरफ कैमरा करने के लिए यह टूल चलाना अनिवार्य है। "
+                "यह स्वायत्त रूप से पूरे कमरे को स्कैन करके लक्ष्य को फ्रेम के बीच में ले आता है। "
+                "जैसे: 'चाबी ढूँढो', 'मेरी तरफ घूमो', 'लैपटॉप देखो'। बिना उपयोगकर्ता के कहे इसे कभी न चलाएँ।"
             ),
             behavior="NON_BLOCKING",
             parameters={
@@ -1119,7 +1086,7 @@ class GeminiLiveBridge:
                 "properties": {
                     "search_entity_description": {
                         "type": "STRING",
-                        "description": "The exact physical object, person, or entity to locate and frame in the room (e.g. 'a person / man (the user talking)', 'keys on a table', 'laptop')."
+                        "description": "ढूँढने वाली वस्तु या व्यक्ति का विवरण (जैसे 'a person / man in the room', 'keys on the table')."
                     }
                 },
                 "required": ["search_entity_description"]
@@ -1129,9 +1096,8 @@ class GeminiLiveBridge:
         camera_move_decl = types.FunctionDeclaration(
             name="camera_move",
             description=(
-                "ONLY for blind manual directional motor nudges (left, right, up, down) when the user commands a raw direction without specifying any subject or person "
-                "(e.g., 'turn left', 'tilt up slightly', 'thoda right karo'). "
-                "DO NOT use this to look at, face, or search for people or objects—use spawn_subagent instead."
+                "केवल साधारण मोटर दिशा निर्देश (बाएँ, दाएँ, ऊपर, नीचे) जब उपयोगकर्ता बिना किसी वस्तु या व्यक्ति का नाम लिए केवल कैमरा हिलाने को कहे "
+                "(जैसे 'बाएँ घूमो', 'थोड़ा ऊपर करो')। किसी चीज़ को ढूँढने के लिए इसका उपयोग न करें।"
             ),
             behavior="NON_BLOCKING",
             parameters={
@@ -1139,16 +1105,16 @@ class GeminiLiveBridge:
                 "properties": {
                     "direction": {
                         "type": "STRING",
-                        "description": "Direction to move: left, right, up, down.",
+                        "description": "घूमने की दिशा: left, right, up, down.",
                         "enum": ["left", "right", "up", "down"]
                     },
                     "duration_ms": {
                         "type": "INTEGER",
-                        "description": "Duration of movement in milliseconds (default: 800 for small nudge)."
+                        "description": "घूमने का समय मिलीसेकंड में (डिफ़ॉल्ट 800)।"
                     },
                     "speed": {
                         "type": "INTEGER",
-                        "description": "Motor speed from 1 to 8 (default: 8)."
+                        "description": "स्पीड 1 से 8 (डिफ़ॉल्ट 8)।"
                     }
                 },
                 "required": ["direction"]
@@ -1157,35 +1123,16 @@ class GeminiLiveBridge:
 
         camera_observe_decl = types.FunctionDeclaration(
             name="camera_observe",
-            description="Inspect what the camera sees directly in front of the lens right now for single-glance user questions.",
+            description="कैमरे के सामने इस समय सीधे क्या दिख रहा है, उसे एक नज़र देखने के लिए जब उपयोगकर्ता पूछे।",
             behavior="NON_BLOCKING",
             parameters={
                 "type": "OBJECT",
                 "properties": {
                     "quality": {
                         "type": "INTEGER",
-                        "description": "Snapshot JPEG quality (1-100, default 80)."
+                        "description": "स्नैपशॉट क्वालिटी (1-100, डिफ़ॉल्ट 80)।"
                     }
                 }
-            }
-        )
-
-        camera_speak_decl = types.FunctionDeclaration(
-            name="camera_speak",
-            description=(
-                "DO NOT USE FOR NORMAL CONVERSATION OR GREETINGS. Your voice is already connected to the camera speaker. "
-                "Only use this if specifically ordered to emit an external broadcast alert sound/text."
-            ),
-            behavior="NON_BLOCKING",
-            parameters={
-                "type": "OBJECT",
-                "properties": {
-                    "text": {
-                        "type": "STRING",
-                        "description": "The broadcast alert text in Hindi or English."
-                    }
-                },
-                "required": ["text"]
             }
         )
 
@@ -1193,7 +1140,6 @@ class GeminiLiveBridge:
             spawn_subagent_decl,
             camera_move_decl,
             camera_observe_decl,
-            camera_speak_decl,
         ])]
 
     def _on_speech_onset(self, prob: float):
@@ -1221,8 +1167,8 @@ class GeminiLiveBridge:
         try:
             if self.session:
                 update_text = (
-                    f"[SUBAGENT VISUAL SEARCH COMPLETED]: {reverted_msg}. "
-                    f"Please announce this search outcome clearly to the user with your voice in 1-2 friendly Hindi sentences without calling any tools (e.g. '{spoken}')."
+                    f"[खोज पूरी हुई / SEARCH COMPLETED]: {reverted_msg}. "
+                    f"कृपया उपयोगकर्ता को सीधे अपनी आवाज़ में 1-2 सरल व स्पष्ट हिन्दी वाक्यों में यह परिणाम बताएँ (जैसे '{spoken}')। कोई टूल न चलाएँ।"
                 )
                 await self.session.send_realtime_input(text=update_text)
                 logger.info("Successfully sent search outcome update to Gemini Live session.")
@@ -1383,7 +1329,7 @@ class GeminiLiveBridge:
                         # Initial greeting prompt in Hindi so the model speaks first in Hindi
                         try:
                             await session.send_realtime_input(
-                                text="[SESSION_INITIALIZED] Say hello directly to the user with your voice in 1 short spoken sentence in Hindi (DO NOT call any tool): 'नमस्ते! मैं आर्यन, बताइए मैं आपके लिए क्या कर सकता हूँ?'"
+                                text="[SESSION_INITIALIZED] उपयोगकर्ता को सीधे अपनी आवाज़ में केवल हिन्दी में एक छोटा अभिवादन कहें (कोई टूल न चलाएँ): 'नमस्ते! मैं आर्यन, बताइए मैं आपके लिए क्या कर सकता हूँ?'"
                             )
                         except Exception as e:
                             logger.debug(f"Initial greeting trigger error: {e}")

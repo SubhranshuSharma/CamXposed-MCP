@@ -523,7 +523,7 @@ class TestPromptAndSchemaIntegrity(unittest.TestCase):
         self.assertIn("spawn_subagent", names)
         self.assertIn("camera_move", names)
         self.assertIn("camera_observe", names)
-        self.assertIn("camera_speak", names)
+        self.assertNotIn("camera_speak", names)
 
         # 2. Subagent does NOT have spawn_subagent in its tools/routing (eliminating recursion natively)
         subagent = gemini.GeminiSubagent(client=bridge.client, camera_ip="127.0.0.1")
