@@ -212,40 +212,8 @@ CRITICAL INSTRUCTIONS:
 """
 
 
-def check_key_quota_available(key: str) -> bool:
-    """Checks if a Gemini API key has remaining quota by performing a minimal pre-flight ping."""
-    import requests
-    try:
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-3-flash-preview:generateContent?key={key}"
-        res = requests.post(url, json={"contents": [{"parts": [{"text": "ping"}]}]}, timeout=4.0)
-        if res.status_code == 200:
-            return True
-        err_msg = ""
-        try:
-            err_msg = res.json().get("error", {}).get("message", "")
-        except Exception:
-            pass
-        if res.status_code == 429 or "quota" in err_msg.lower() or "resource_exhausted" in err_msg.lower():
-            logger.warning(f"Key ...{key[-6:]} quota exceeded (HTTP 429): {err_msg[:80]}")
-            return False
-        # Other errors (e.g. invalid key)
-        if res.status_code in (400, 403):
-            logger.warning(f"Key ...{key[-6:]} rejected (HTTP {res.status_code}): {err_msg[:80]}")
-            return False
-        # If response was temporary error or other status, still assume usable
-        return True
-    except Exception as e:
-        logger.debug(f"Pre-flight quota check warning for key ...{key[-6:]}: {e}")
-        return True
-
-
-def get_gemini_api_key() -> str:
-    """
-    Retrieves Gemini API key with multi-key fallback.
-    Keys are loaded in order of priority (environment variable, then config file line-by-line).
-    Each key is checked for quota availability at start of session; if quota is exhausted,
-    the next key in the list is automatically tried.
-    """
+def load_all_candidate_gemini_keys() -> list[str]:
+    """Loads all candidate Gemini API keys in priority order (env, then config file line-by-line)."""
     candidates: list[str] = []
 
     # 1. Environment variable
@@ -267,6 +235,41 @@ def get_gemini_api_key() -> str:
         except Exception as e:
             logger.warning(f"Failed to read saved Gemini API keys from {KEY_FILE}: {e}")
 
+    return candidates
+
+
+def check_key_quota_available(key: str) -> bool:
+    """Checks if a Gemini API key has remaining quota by performing a minimal pre-flight ping."""
+    import requests
+    try:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-3-flash-preview:generateContent?key={key}"
+        res = requests.post(url, json={"contents": [{"parts": [{"text": "ping"}]}]}, timeout=4.0)
+        if res.status_code == 200:
+            return True
+        err_msg = ""
+        try:
+            err_msg = res.json().get("error", {}).get("message", "")
+        except Exception:
+            pass
+        if res.status_code == 429 or "quota" in err_msg.lower() or "resource_exhausted" in err_msg.lower():
+            logger.warning(f"Key ...{key[-6:]} quota exceeded (HTTP 429): {err_msg[:80]}")
+        else:
+            logger.warning(f"Key ...{key[-6:]} rejected (HTTP {res.status_code}): {err_msg[:80]}")
+        return False
+    except Exception as e:
+        logger.warning(f"Key ...{key[-6:]} pre-flight test failed or timed out: {e}")
+        return False
+
+
+def get_gemini_api_key() -> str:
+    """
+    Retrieves Gemini API key with multi-key fallback.
+    Keys are loaded in order of priority (environment variable, then config file line-by-line).
+    Each key is checked for quota availability at start of session; if quota is exhausted,
+    the next key in the list is automatically tried.
+    """
+    candidates = load_all_candidate_gemini_keys()
+
     # Check candidates for available quota
     if candidates:
         logger.info(f"Loaded {len(candidates)} candidate Gemini API key(s). Checking quota availability...")
@@ -276,8 +279,8 @@ def get_gemini_api_key() -> str:
                 return key
             logger.warning(f"Gemini API key [{idx}/{len(candidates)}] (...{key[-6:]}) has exhausted quota. Checking next...")
 
-        # If all candidates had quota errors, return first as fallback
-        logger.warning("All candidate keys reported quota exceeded. Using top priority key as fallback.")
+        # If all candidates had quota errors, return last active key or key 1 as fallback
+        logger.warning("All candidate keys reported quota exceeded. Using key [1] as fallback.")
         return candidates[0]
 
     if sys.stdin.isatty():
@@ -614,6 +617,11 @@ class GeminiCameraSpeaker:
                 self.socket = None
                 logger.info(f"[Barge-in] Cut off speaker output and released TCP {self.PORT} ({reason})")
 
+    def close(self):
+        """Clean shutdown of speaker audio and socket."""
+        self.running = False
+        self.stop_playback("shutdown")
+
     def enqueue_pcm_24k(self, pcm_24k: bytes):
         """Converts 24kHz 16-bit PCM to 8kHz A-law and queues for transmission."""
         if not pcm_24k:
@@ -666,7 +674,14 @@ class GeminiSubagent:
     each frame using gemini-3.8-flash. DOES NOT expose spawn_subagent to eliminate recursion.
     """
 
-    def __init__(self, client: genai.Client, camera_ip: str, model_name: str = GEMINI_CHAT_MODEL):
+    def __init__(
+        self,
+        client: genai.Client,
+        camera_ip: str,
+        model_name: str = GEMINI_CHAT_MODEL,
+        candidate_keys: Optional[list[str]] = None,
+        current_key: Optional[str] = None
+    ):
         self.client = client
         self.camera_ip = camera_ip
         self.cam = resolve_camera(camera_ip)
@@ -675,6 +690,28 @@ class GeminiSubagent:
         self._current_target = ""
         self._search_thread: Optional[threading.Thread] = None
         self._lock = threading.Lock()
+        self.candidate_keys = candidate_keys or load_all_candidate_gemini_keys()
+        self.current_key = current_key or (self.candidate_keys[0] if self.candidate_keys else "")
+
+    def _rotate_key_on_quota_error(self) -> bool:
+        """Rotates to next candidate key when 429 quota error is hit."""
+        with self._lock:
+            if not self.candidate_keys or len(self.candidate_keys) <= 1:
+                return False
+            curr_idx = 0
+            if self.current_key in self.candidate_keys:
+                curr_idx = self.candidate_keys.index(self.current_key)
+            next_idx = (curr_idx + 1) % len(self.candidate_keys)
+            next_key = self.candidate_keys[next_idx]
+            if next_key == self.current_key:
+                return False
+            logger.warning(
+                f"[Subagent] Quota exhausted on key ...{self.current_key[-6:]}. "
+                f"Failing over to key [{next_idx+1}/{len(self.candidate_keys)}] (...{next_key[-6:]})..."
+            )
+            self.current_key = next_key
+            self.client = genai.Client(api_key=next_key)
+            return True
 
     def is_busy(self) -> bool:
         with self._lock:
@@ -713,6 +750,7 @@ class GeminiSubagent:
     ):
         found = False
         found_details = ""
+        quota_exhausted = False
         step_count = 0
 
         try:
@@ -738,8 +776,12 @@ class GeminiSubagent:
 
                 return False, f"stalled(disp={diag.displacement:.1f}px, diag={diag.summary()[:60]}...)"
 
-            def check_frame_for_target(snapshot_bytes: bytes, context_desc: str) -> tuple[bool, str, Optional[list[int]]]:
-                nonlocal step_count
+            def check_frame_for_target(snapshot_bytes: Optional[bytes], context_desc: str) -> tuple[bool, str, Optional[list[int]]]:
+                nonlocal step_count, quota_exhausted
+                if not snapshot_bytes or len(snapshot_bytes) < 100:
+                    logger.warning(f"[Subagent] Invalid/empty snapshot bytes, skipping vision check.")
+                    return False, "camera_frame_capture_failed", None
+
                 step_count += 1
                 prompt = (
                     f"You are an autonomous persistent visual search agent searching for '{target}' in this physical room using an ONVIF PTZ camera ({context_desc}). "
@@ -751,63 +793,76 @@ class GeminiSubagent:
                     f"\"box_2d\": [ymin, xmin, ymax, xmax] (normalized integers from 0 to 1000 bounding '{target}' if FOUND, or [] if NOT_FOUND). "
                     f"Do not guess or hallucinate."
                 )
-                candidate_models = ["gemini-3-flash-preview", self.model_name, "gemini-3.8-flash"]
-                # De-duplicate while preserving order
+                candidate_models = ["gemini-3-flash-preview", self.model_name]
                 models_to_try = list(dict.fromkeys(candidate_models))
 
                 import concurrent.futures
                 for model in models_to_try:
-                    try:
-                        def _do_generate():
-                            return self.client.models.generate_content(
-                                model=model,
-                                contents=[
-                                    types.Part.from_bytes(data=snapshot_bytes, mime_type="image/jpeg"),
-                                    prompt
-                                ],
-                                config=types.GenerateContentConfig(
-                                    response_mime_type="application/json",
-                                    temperature=0.1,
-                                    max_output_tokens=256
-                                )
-                            )
-
-                        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
-                            future = executor.submit(_do_generate)
-                            try:
-                                response = future.result(timeout=12.0)
-                            except concurrent.futures.TimeoutError:
-                                logger.warning(f"[Subagent] Model {model} timed out after 12s, falling back...")
-                                continue
-
-                        raw_text = (response.text or "").strip()
-                        parsed_box = None
+                    for key_attempt in range(max(1, len(self.candidate_keys))):
                         try:
-                            parsed = json.loads(raw_text)
-                            status = str(parsed.get("status", "")).strip().upper()
-                            details = str(parsed.get("details", "")).strip()
-                            b = parsed.get("box_2d")
-                            if isinstance(b, list) and len(b) == 4:
-                                try:
-                                    parsed_box = [int(v) for v in b]
-                                except Exception:
-                                    parsed_box = None
-                        except Exception:
-                            upper_raw = raw_text.upper()
-                            status = "NOT_FOUND" if ("NOT_FOUND" in upper_raw or "NOT FOUND" in upper_raw) else ("FOUND" if "FOUND" in upper_raw else "NOT_FOUND")
-                            details = raw_text
-                            parsed_box = None
+                            def _do_generate():
+                                return self.client.models.generate_content(
+                                    model=model,
+                                    contents=[
+                                        types.Part.from_bytes(data=snapshot_bytes, mime_type="image/jpeg"),
+                                        prompt
+                                    ],
+                                    config=types.GenerateContentConfig(
+                                        response_mime_type="application/json",
+                                        temperature=0.1,
+                                        max_output_tokens=256
+                                    )
+                                )
 
-                        logger.info(f"[Subagent] Step {step_count} ({context_desc}, {model}): status={status}, box={parsed_box} - {details[:90]}...")
-                        if status == "FOUND":
-                            return True, details, parsed_box
-                        return False, details, None
-                    except Exception as e:
-                        err_str = str(e)
-                        if "503" in err_str or "404" in err_str or "UNAVAILABLE" in err_str or "NOT_FOUND" in err_str or "429" in err_str:
-                            logger.warning(f"[Subagent] Model {model} unavailable ({err_str[:60]}), trying next candidate...")
-                            continue
-                        logger.warning(f"[Subagent] Error querying Gemini vision with {model}: {e}")
+                            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+                                future = executor.submit(_do_generate)
+                                try:
+                                    response = future.result(timeout=6.0)
+                                except concurrent.futures.TimeoutError:
+                                    logger.warning(f"[Subagent] Model {model} timed out after 6s, trying next candidate...")
+                                    break
+
+                            raw_text = (response.text or "").strip()
+                            parsed_box = None
+                            try:
+                                parsed = json.loads(raw_text)
+                                status = str(parsed.get("status", "")).strip().upper()
+                                details = str(parsed.get("details", "")).strip()
+                                b = parsed.get("box_2d")
+                                if isinstance(b, list) and len(b) == 4:
+                                    try:
+                                        parsed_box = [int(v) for v in b]
+                                    except Exception:
+                                        parsed_box = None
+                            except Exception:
+                                upper_raw = raw_text.upper()
+                                status = "NOT_FOUND" if ("NOT_FOUND" in upper_raw or "NOT FOUND" in upper_raw) else ("FOUND" if "FOUND" in upper_raw else "NOT_FOUND")
+                                details = raw_text
+                                parsed_box = None
+
+                            logger.info(f"[Subagent] Step {step_count} ({context_desc}, {model}): status={status}, box={parsed_box} - {details[:90]}...")
+                            if status == "FOUND":
+                                return True, details, parsed_box
+                            return False, details, None
+
+                        except Exception as e:
+                            err_str = str(e)
+                            if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str or "quota" in err_str.lower():
+                                logger.warning(f"[Subagent] Quota exceeded (429) on model {model}: {err_str[:70]}")
+                                if self._rotate_key_on_quota_error():
+                                    continue
+                                else:
+                                    logger.error("[Subagent] All available Gemini API keys have exhausted quota!")
+                                    quota_exhausted = True
+                                    return False, "QUOTA_EXHAUSTED", None
+
+                            if "503" in err_str or "404" in err_str or "UNAVAILABLE" in err_str or "NOT_FOUND" in err_str:
+                                logger.warning(f"[Subagent] Model {model} unavailable ({err_str[:60]}), trying next candidate...")
+                                break
+
+                            logger.warning(f"[Subagent] Error querying Gemini vision with {model}: {e}")
+                            break
+
                 return False, "", None
 
             found_box: Optional[list[int]] = None
@@ -817,7 +872,9 @@ class GeminiSubagent:
             initial_snap = capture_camera_snapshot(self.cam)
             if initial_snap:
                 is_hit, details, box = check_frame_for_target(initial_snap, "initial view")
-                if is_hit:
+                if quota_exhausted or details == "QUOTA_EXHAUSTED":
+                    quota_exhausted = True
+                elif is_hit:
                     found = True
                     found_details = details
                     found_box = box
@@ -825,13 +882,13 @@ class GeminiSubagent:
                     logger.info(f"[Subagent] TARGET ACQUIRED immediately! {found_details}")
 
             # 2. Span Direction 1: Go RIGHT until physical mechanical endstop (view truly stops changing)
-            if not found:
+            if not found and not quota_exhausted:
                 logger.info("[Subagent] Panning RIGHT across the room until physical endstop is reached...")
                 prev_snap = initial_snap
                 right_steps = 0
                 right_stall_streak = 0
 
-                while self._is_busy:
+                while self._is_busy and not quota_exhausted:
                     right_steps += 1
                     logger.info(f"[Subagent] Moving right (step {right_steps})...")
                     move_camera(self.cam, direction="right", duration_ms=1000, speed=8)
@@ -855,6 +912,9 @@ class GeminiSubagent:
 
                     prev_snap = curr_snap
                     is_hit, details, box = check_frame_for_target(curr_snap, f"panning right step {right_steps}")
+                    if quota_exhausted or details == "QUOTA_EXHAUSTED":
+                        quota_exhausted = True
+                        break
                     if is_hit:
                         found = True
                         found_details = details
@@ -864,13 +924,13 @@ class GeminiSubagent:
                         break
 
             # 3. Span Direction 2: Reverse and pan LEFT until physical mechanical endstop on the other side
-            if not found:
+            if not found and not quota_exhausted:
                 logger.info("[Subagent] Reversing direction: panning LEFT across entire room span until physical endstop...")
                 prev_snap = capture_camera_snapshot(self.cam)
                 left_steps = 0
                 left_stall_streak = 0
 
-                while self._is_busy:
+                while self._is_busy and not quota_exhausted:
                     left_steps += 1
                     logger.info(f"[Subagent] Moving left (step {left_steps})...")
                     move_camera(self.cam, direction="left", duration_ms=1000, speed=8)
@@ -894,6 +954,9 @@ class GeminiSubagent:
 
                     prev_snap = curr_snap
                     is_hit, details, box = check_frame_for_target(curr_snap, f"panning left step {left_steps}")
+                    if quota_exhausted or details == "QUOTA_EXHAUSTED":
+                        quota_exhausted = True
+                        break
                     if is_hit:
                         found = True
                         found_details = details
@@ -903,7 +966,7 @@ class GeminiSubagent:
                         break
 
             # 4. Fine-Tuned Centering: Adjust camera so target is in the middle 50% of the frame [250, 750]
-            if found and self._is_busy:
+            if found and not quota_exhausted and self._is_busy:
                 logger.info("[Subagent] Checking target framing to ensure it is within middle 50% of the frame...")
                 if not found_box and latest_snap:
                     _, found_details, found_box = check_frame_for_target(latest_snap, "centering box localization")
@@ -970,12 +1033,15 @@ class GeminiSubagent:
                             break
 
             # Revert to clean outcome messages
-            if found:
+            if quota_exhausted:
+                reverted_msg = "QUOTA_EXHAUSTED: All Gemini API keys have exceeded quota limits."
+                spoken = "API quota limit samapt ho gaya hai. Kripya billing plan check karein ya nayi key jodein."
+            elif found:
                 reverted_msg = f"FOUND: '{target}' was found and framed in the center of view. Details: {found_details}"
-                spoken = f"{target} mil gayi! Camera ko target par center kar diya hai."
+                spoken = f"{target} mil gaya! Camera ko target par center kar diya hai."
             else:
                 reverted_msg = f"NOT_FOUND: '{target}' was not found after scanning the entire physical span from end to end."
-                spoken = f"Pure kamre me dono taraf dekhne par bhi {target} nahi mili."
+                spoken = f"Pure kamre me dono taraf dekhne par bhi {target} nahi mila."
 
         except Exception as e:
             logger.error(f"[Subagent] Fatal error during search sweep: {e}")
@@ -1011,10 +1077,16 @@ class GeminiLiveBridge:
         self.voice_name = voice_name
         self.inactivity_timeout_s = inactivity_timeout_s
 
+        self.candidate_keys = load_all_candidate_gemini_keys()
         self.client = genai.Client(api_key=self.api_key)
         self.mic: Optional[GeminiCameraMicCapture] = None
         self.speaker: Optional[GeminiCameraSpeaker] = None
-        self.subagent = GeminiSubagent(client=self.client, camera_ip=self.camera_ip)
+        self.subagent = GeminiSubagent(
+            client=self.client,
+            camera_ip=self.camera_ip,
+            candidate_keys=self.candidate_keys,
+            current_key=self.api_key
+        )
 
         self.running = True
         self.session: Optional[Any] = None
