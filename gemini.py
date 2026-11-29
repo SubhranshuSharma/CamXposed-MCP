@@ -831,7 +831,7 @@ class GeminiSubagent:
                                     config=types.GenerateContentConfig(
                                         response_mime_type="application/json",
                                         temperature=0.2,
-                                        max_output_tokens=512
+                                        max_output_tokens=2048
                                     )
                                 )
 
@@ -861,7 +861,7 @@ class GeminiSubagent:
                                 # Extract from outermost braces if present
                                 start_idx = json_candidate.find("{")
                                 end_idx = json_candidate.rfind("}")
-                                if start_idx != -1 and end_idx != -1:
+                                if start_idx != -1 and end_idx != -1 and end_idx > start_idx:
                                     json_candidate = json_candidate[start_idx:end_idx + 1]
 
                                 parsed = json.loads(json_candidate)
@@ -874,8 +874,13 @@ class GeminiSubagent:
                                     except Exception:
                                         parsed_box = None
                             except Exception:
-                                upper_raw = raw_text.upper()
-                                status = "NOT_FOUND" if ("NOT_FOUND" in upper_raw or "NOT FOUND" in upper_raw) else ("FOUND" if "FOUND" in upper_raw else "NOT_FOUND")
+                                # Fallback if JSON was truncated or malformed:
+                                # Only declare FOUND if explicitly 'status': 'FOUND' or 'status': 'found'
+                                import re
+                                if re.search(r'["\']status["\']\s*:\s*["\']FOUND["\']', raw_text, re.IGNORECASE):
+                                    status = "FOUND"
+                                else:
+                                    status = "NOT_FOUND"
                                 details = raw_text
                                 parsed_box = None
 
