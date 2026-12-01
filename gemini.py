@@ -1290,6 +1290,19 @@ class GeminiLiveBridge:
             parameters={"type": "OBJECT", "properties": {}}
         )
 
+        set_search_direction_decl = types.FunctionDeclaration(
+            name="set_search_direction",
+            description="Change the direction of an already-running room search immediately when the user says start from left/right or change direction. This is a live steering command, not a new search.",
+            behavior="NON_BLOCKING",
+            parameters={
+                "type": "OBJECT",
+                "properties": {
+                    "direction": {"type": "STRING", "enum": ["left", "right"], "description": "Direction to begin sweeping immediately."}
+                },
+                "required": ["direction"]
+            }
+        )
+
         camera_move_decl = types.FunctionDeclaration(
             name="camera_move",
             description=(
@@ -1337,6 +1350,7 @@ class GeminiLiveBridge:
             spawn_subagent_decl,
             stop_search_decl,
             search_status_decl,
+            set_search_direction_decl,
             camera_move_decl,
             camera_observe_decl,
         ])]
@@ -1366,7 +1380,7 @@ class GeminiLiveBridge:
         try:
             if self.session:
                 update_text = (
-                    f"[खोज पूरी हुई / SEARCH COMPLETED]: {reverted_msg}. "
+                    f"[SUBAGENT AUTHORITATIVE STATE UPDATE]: {reverted_msg}. "
                     f"कृपया उपयोगकर्ता को सीधे अपनी आवाज़ में 1-2 सरल व स्पष्ट हिन्दी वाक्यों में यह परिणाम बताएँ (जैसे '{spoken}')। कोई टूल न चलाएँ।"
                 )
                 await self.session.send_realtime_input(text=update_text)
@@ -1404,6 +1418,15 @@ class GeminiLiveBridge:
 
         elif name == "get_search_status":
             response_dict = {"status": self.subagent.get_status()}
+
+        elif name == "set_search_direction":
+            direction = args.get("direction", "")
+            changed = self.subagent.request_direction(direction)
+            response_dict = {
+                "status": "direction_change_accepted" if changed else "no_active_search",
+                "direction": direction,
+                "message": f"Active search will now sweep {direction}." if changed else "No active search to steer."
+            }
 
         elif name == "camera_move":
             direction = args.get("direction", "left")
