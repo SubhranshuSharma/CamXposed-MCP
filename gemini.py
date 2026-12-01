@@ -773,6 +773,7 @@ class GeminiSubagent:
             if not self._is_busy:
                 return False
             self._stop_event.set()
+            self._direction_event.set()
         try:
             lan_engine.stop_tracked_move(self.cam, send_hardware_stop=True)
         except Exception as e:
