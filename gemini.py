@@ -1170,7 +1170,7 @@ class GeminiSubagent:
                 spoken = "Theek hai, search rok di hai. Poora room scan nahi hua hai."
             elif found:
                 import re
-                match = re.search(r"MATCHED_TARGET=(.*?)\\.", found_details)
+                match = re.search(r"MATCHED_TARGET=(.*?)\.", found_details)
                 found_target = match.group(1).strip() if match else target
                 with self._lock:
                     remaining = [t for t in self._targets if t.casefold() != found_target.casefold()]
