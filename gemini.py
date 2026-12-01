@@ -708,6 +708,7 @@ class GeminiSubagent:
         self._current_target = ""
         self._targets: list[str] = []
         self._start_direction = "right"
+        self._current_direction = "right"
         self._direction_override: Optional[str] = None
         self._stop_event = threading.Event()
         self._direction_event = threading.Event()
@@ -749,7 +750,7 @@ class GeminiSubagent:
     def get_status(self) -> str:
         with self._lock:
             if self._is_busy:
-                return f"RUNNING: searching for {', '.join(self._targets)}; direction={self._direction_override or self._start_direction}. Not completed."
+                return f"RUNNING: searching for {', '.join(self._targets)}; current direction={self._current_direction}. Not completed."
             return self._last_outcome or "IDLE: no search is running."
 
     def request_direction(self, direction: str) -> bool:
@@ -760,6 +761,7 @@ class GeminiSubagent:
             if not self._is_busy:
                 return False
             self._direction_override = direction
+            self._current_direction = direction
             self._direction_event.set()
         try:
             lan_engine.stop_tracked_move(self.cam, send_hardware_stop=True)
@@ -815,6 +817,7 @@ class GeminiSubagent:
             self._targets = [target_description] if target_description else []
             self._current_target = target_description
             self._start_direction = start_direction
+            self._current_direction = start_direction
             self._direction_override = None
             self._search_state = "running"
             self._last_outcome = ""
@@ -1018,6 +1021,8 @@ class GeminiSubagent:
                     override = self.take_direction_override()
                     if override:
                         sweep_direction = override
+                        with self._lock:
+                            self._current_direction = override
                         right_stall_streak = 0
                         prev_snap = capture_camera_snapshot(self.cam)
                         logger.info(f"[Subagent] Applying live direction change: {sweep_direction.upper()}")
@@ -1071,6 +1076,8 @@ class GeminiSubagent:
                     override = self.take_direction_override()
                     if override:
                         sweep_direction = override
+                        with self._lock:
+                            self._current_direction = override
                         left_stall_streak = 0
                         prev_snap = capture_camera_snapshot(self.cam)
                         logger.info(f"[Subagent] Applying live direction change: {sweep_direction.upper()}")
