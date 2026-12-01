@@ -706,6 +706,12 @@ class GeminiSubagent:
         self.model_name = model_name
         self._is_busy = False
         self._current_target = ""
+        self._targets: list[str] = []
+        self._start_direction = "right"
+        self._direction_override: Optional[str] = None
+        self._stop_event = threading.Event()
+        self._search_state = "idle"
+        self._last_outcome = ""
         self._search_thread: Optional[threading.Thread] = None
         self._lock = threading.Lock()
         self.candidate_keys = candidate_keys or load_all_candidate_gemini_keys()
@@ -737,21 +743,71 @@ class GeminiSubagent:
 
     def get_target(self) -> str:
         with self._lock:
-            return self._current_target
+            return ", ".join(self._targets) if self._targets else self._current_target
+
+    def get_status(self) -> str:
+        with self._lock:
+            if self._is_busy:
+                return f"RUNNING: searching for {', '.join(self._targets)}; direction={self._direction_override or self._start_direction}. Not completed."
+            return self._last_outcome or "IDLE: no search is running."
+
+    def request_direction(self, direction: str) -> bool:
+        direction = direction.lower().strip()
+        if direction not in ("left", "right"):
+            return False
+        with self._lock:
+            if not self._is_busy:
+                return False
+            self._direction_override = direction
+        logger.info(f"[Subagent] Live direction override requested: {direction.upper()}")
+        return True
+
+    def stop_search(self) -> bool:
+        with self._lock:
+            if not self._is_busy:
+                return False
+            self._stop_event.set()
+        logger.info("[Subagent] User requested immediate search cancellation.")
+        return True
+
+    def should_continue(self) -> bool:
+        with self._lock:
+            return self._is_busy and not self._stop_event.is_set()
+
+    def take_direction_override(self) -> Optional[str]:
+        with self._lock:
+            direction = self._direction_override
+            self._direction_override = None
+            return direction
 
     def start_search(
         self,
         target_description: str,
-        on_finish: Optional[Callable[[str, str, bool], None]] = None
+        on_finish: Optional[Callable[[str, str, bool], None]] = None,
+        start_direction: str = "right"
     ) -> bool:
+        target_description = target_description.strip()
+        start_direction = start_direction.lower().strip()
+        if start_direction not in ("left", "right"):
+            start_direction = "right"
         with self._lock:
             if self._is_busy:
-                logger.warning(f"Subagent already busy searching for: '{self._current_target}'")
-                return False
+                if target_description and target_description.casefold() not in {t.casefold() for t in self._targets}:
+                    self._targets.append(target_description)
+                    self._current_target = ", ".join(self._targets)
+                    logger.info(f"[Subagent] Added target to active search: {target_description}")
+                self._direction_override = start_direction if start_direction != "right" else self._direction_override
+                return True
             self._is_busy = True
+            self._stop_event.clear()
+            self._targets = [target_description] if target_description else []
             self._current_target = target_description
+            self._start_direction = start_direction
+            self._direction_override = None
+            self._search_state = "running"
+            self._last_outcome = ""
 
-        logger.info(f"Starting autonomous visual search subagent for: '{target_description}'")
+        logger.info(f"Starting autonomous visual search subagent for: '{target_description}' (first direction: {start_direction})")
         self._search_thread = threading.Thread(
             target=self._search_worker,
             args=(target_description, on_finish),
@@ -768,6 +824,7 @@ class GeminiSubagent:
     ):
         found = False
         found_details = ""
+        found_target = target
         quota_exhausted = False
         step_count = 0
 
@@ -801,16 +858,19 @@ class GeminiSubagent:
                     return False, "camera_frame_capture_failed", None
 
                 step_count += 1
+                with self._lock:
+                    active_targets = list(self._targets)
+                target_text = ", ".join(active_targets) if active_targets else target
                 prompt = (
-                    f"You are an autonomous visual search agent searching for '{target}' in this room snapshot ({context_desc}).\n"
-                    f"OBJECTIVE: Stop scanning as soon as you find the first plausible match or candidate for '{target}'.\n"
+                    f"You are an autonomous visual search agent searching for ANY of these targets: {target_text} in this room snapshot ({context_desc}).\n"
+                    f"OBJECTIVE: Stop scanning as soon as ANY listed target is found. Identify which exact target matched.\n"
                     f"Carefully inspect all surfaces, tables, desks, furniture, background, and objects in view.\n"
-                    f"If '{target}' (or any plausible match or candidate for it) is visible in this frame:\n"
-                    f"- Immediately set 'status' to 'FOUND' so the camera can halt scanning and center it.\n"
+                    f"If any listed target is visible in this frame:\n"
+                    f"- Immediately set 'status' to 'FOUND' and populate matched_target with the exact target.\n"
                     f"- Estimate its bounding box [ymin, xmin, ymax, xmax] in 0-1000 normalized coordinates.\n"
                     f"If completely absent with no plausible match, set 'status' to 'NOT_FOUND'.\n\n"
                     f"Output strictly valid JSON:\n"
-                    f'{{"status": "FOUND" or "NOT_FOUND", '
+                    f'{{"status": "FOUND" or "NOT_FOUND", "matched_target": "exact matching target or empty", '
                     f'"details": "short explanation of the detected target and its location, or what is in view if absent", '
                     f'"box_2d": [ymin, xmin, ymax, xmax]}}'
                 )
@@ -867,6 +927,7 @@ class GeminiSubagent:
                                 parsed = json.loads(json_candidate)
                                 status = str(parsed.get("status", "")).strip().upper()
                                 details = str(parsed.get("details", "")).strip()
+                                matched_target = str(parsed.get("matched_target", "")).strip()
                                 b = parsed.get("box_2d")
                                 if isinstance(b, list) and len(b) == 4:
                                     try:
@@ -884,6 +945,12 @@ class GeminiSubagent:
                                 details = raw_text
                                 parsed_box = None
 
+                            if status == "FOUND":
+                                with self._lock:
+                                    targets_now = list(self._targets)
+                                if matched_target not in targets_now:
+                                    matched_target = next((t for t in targets_now if t.casefold() in details.casefold()), targets_now[0] if targets_now else target)
+                                details = f"MATCHED_TARGET={matched_target}. {details}"
                             logger.info(f"[Subagent] Step {step_count} ({context_desc}, {model}): status={status}, box={parsed_box} | {details}")
                             if status == "FOUND":
                                 return True, details, parsed_box
@@ -912,6 +979,9 @@ class GeminiSubagent:
             found_box: Optional[list[int]] = None
             latest_snap: Optional[bytes] = None
 
+            with self._lock:
+                sweep_direction = self._start_direction
+
             # 1. Check initial starting view
             initial_snap = capture_camera_snapshot(self.cam)
             if initial_snap:
@@ -927,16 +997,23 @@ class GeminiSubagent:
 
             # 2. Span Direction 1: Go RIGHT until physical mechanical endstop (view truly stops changing)
             if not found and not quota_exhausted:
-                logger.info("[Subagent] Panning RIGHT across the room until physical endstop is reached...")
+                logger.info(f"[Subagent] Panning {sweep_direction.upper()} first across the room until physical endstop is reached...")
                 prev_snap = initial_snap
                 right_steps = 0
                 right_stall_streak = 0
 
-                while self._is_busy and not quota_exhausted:
+                while self.should_continue() and not quota_exhausted:
+                    override = self.take_direction_override()
+                    if override:
+                        sweep_direction = override
+                        right_stall_streak = 0
+                        prev_snap = capture_camera_snapshot(self.cam)
+                        logger.info(f"[Subagent] Applying live direction change: {sweep_direction.upper()}")
                     right_steps += 1
-                    logger.info(f"[Subagent] Moving right (step {right_steps})...")
-                    move_camera(self.cam, direction="right", duration_ms=1000, speed=8)
-                    time.sleep(1.3)
+                    logger.info(f"[Subagent] Moving {sweep_direction} (step {right_steps})...")
+                    if not self.should_continue(): break
+                    move_camera(self.cam, direction=sweep_direction, duration_ms=1000, speed=8)
+                    if self._stop_event.wait(1.3): break
 
                     curr_snap = capture_camera_snapshot(self.cam)
                     if not curr_snap:
@@ -946,16 +1023,16 @@ class GeminiSubagent:
                         changed, reason = is_view_changed(prev_snap, curr_snap)
                         if not changed:
                             right_stall_streak += 1
-                            logger.info(f"[Subagent] Right stall observation streak={right_stall_streak}/3 ({reason})")
+                            logger.info(f"[Subagent] {sweep_direction.title()} stall observation streak={right_stall_streak}/3 ({reason})")
                             if right_stall_streak >= 3:
-                                logger.info(f"[Subagent] Right physical endstop reached after {right_steps} moves. Now reversing to explore complete opposite span to the left.")
+                                logger.info(f"[Subagent] {sweep_direction.title()} physical endstop reached after {right_steps} moves. Reversing across the span.")
                                 break
                         else:
                             right_stall_streak = 0
-                            logger.debug(f"[Subagent] Right step {right_steps} confirmed move ({reason})")
+                            logger.debug(f"[Subagent] {sweep_direction.title()} step {right_steps} confirmed move ({reason})")
 
                     prev_snap = curr_snap
-                    is_hit, details, box = check_frame_for_target(curr_snap, f"panning right step {right_steps}")
+                    is_hit, details, box = check_frame_for_target(curr_snap, f"panning {sweep_direction} step {right_steps}")
                     if quota_exhausted or details == "QUOTA_EXHAUSTED":
                         quota_exhausted = True
                         break
@@ -964,21 +1041,29 @@ class GeminiSubagent:
                         found_details = details
                         found_box = box
                         latest_snap = curr_snap
-                        logger.info(f"[Subagent] TARGET ACQUIRED while panning right! {found_details}")
+                        logger.info(f"[Subagent] TARGET ACQUIRED while panning {sweep_direction}! {found_details}")
                         break
 
             # 3. Span Direction 2: Reverse and pan LEFT until physical mechanical endstop on the other side
             if not found and not quota_exhausted:
-                logger.info("[Subagent] Reversing direction: panning LEFT across entire room span until physical endstop...")
+                sweep_direction = "left" if sweep_direction == "right" else "right"
+                logger.info(f"[Subagent] Reversing direction: panning {sweep_direction.upper()} across entire room span...")
                 prev_snap = capture_camera_snapshot(self.cam)
                 left_steps = 0
                 left_stall_streak = 0
 
-                while self._is_busy and not quota_exhausted:
+                while self.should_continue() and not quota_exhausted:
+                    override = self.take_direction_override()
+                    if override:
+                        sweep_direction = override
+                        left_stall_streak = 0
+                        prev_snap = capture_camera_snapshot(self.cam)
+                        logger.info(f"[Subagent] Applying live direction change: {sweep_direction.upper()}")
                     left_steps += 1
-                    logger.info(f"[Subagent] Moving left (step {left_steps})...")
-                    move_camera(self.cam, direction="left", duration_ms=1000, speed=8)
-                    time.sleep(1.3)
+                    logger.info(f"[Subagent] Moving {sweep_direction} (step {left_steps})...")
+                    if not self.should_continue(): break
+                    move_camera(self.cam, direction=sweep_direction, duration_ms=1000, speed=8)
+                    if self._stop_event.wait(1.3): break
 
                     curr_snap = capture_camera_snapshot(self.cam)
                     if not curr_snap:
@@ -988,16 +1073,16 @@ class GeminiSubagent:
                         changed, reason = is_view_changed(prev_snap, curr_snap)
                         if not changed:
                             left_stall_streak += 1
-                            logger.info(f"[Subagent] Left stall observation streak={left_stall_streak}/3 ({reason})")
+                            logger.info(f"[Subagent] {sweep_direction.title()} stall observation streak={left_stall_streak}/3 ({reason})")
                             if left_stall_streak >= 3:
-                                logger.info(f"[Subagent] Left physical endstop reached after {left_steps} moves. Complete room span exhausted.")
+                                logger.info(f"[Subagent] {sweep_direction.title()} physical endstop reached after {left_steps} moves. Complete room span exhausted.")
                                 break
                         else:
                             left_stall_streak = 0
-                            logger.debug(f"[Subagent] Left step {left_steps} confirmed move ({reason})")
+                            logger.debug(f"[Subagent] {sweep_direction.title()} step {left_steps} confirmed move ({reason})")
 
                     prev_snap = curr_snap
-                    is_hit, details, box = check_frame_for_target(curr_snap, f"panning left step {left_steps}")
+                    is_hit, details, box = check_frame_for_target(curr_snap, f"panning {sweep_direction} step {left_steps}")
                     if quota_exhausted or details == "QUOTA_EXHAUSTED":
                         quota_exhausted = True
                         break
@@ -1006,18 +1091,18 @@ class GeminiSubagent:
                         found_details = details
                         found_box = box
                         latest_snap = curr_snap
-                        logger.info(f"[Subagent] TARGET ACQUIRED while panning left! {found_details}")
+                        logger.info(f"[Subagent] TARGET ACQUIRED while panning {sweep_direction}! {found_details}")
                         break
 
             # 4. Fine-Tuned Centering: Adjust camera so target is in the middle 50% of the frame [250, 750]
-            if found and not quota_exhausted and self._is_busy:
+            if found and not quota_exhausted and self.should_continue():
                 logger.info("[Subagent] Checking target framing to ensure it is within middle 50% of the frame...")
                 if not found_box and latest_snap:
                     _, found_details, found_box = check_frame_for_target(latest_snap, "centering box localization")
 
                 curr_box = found_box
                 for fine_step in range(1, 6):
-                    if not self._is_busy or not curr_box:
+                    if not self.should_continue() or not curr_box:
                         break
                     ymin, xmin, ymax, xmax = curr_box
                     cx = (xmin + xmax) / 2.0
@@ -1080,12 +1165,26 @@ class GeminiSubagent:
             if quota_exhausted:
                 reverted_msg = "QUOTA_EXHAUSTED: All Gemini API keys have exceeded quota limits."
                 spoken = "API quota limit samapt ho gaya hai. Kripya billing plan check karein ya nayi key jodein."
+            elif self._stop_event.is_set():
+                reverted_msg = f"STOPPED: User stopped the search. Room scan is incomplete. Found: {found_details if found else 'nothing confirmed'}."
+                spoken = "Theek hai, search rok di hai. Poora room scan nahi hua hai."
             elif found:
-                reverted_msg = f"FOUND: '{target}' was found and framed in the center of view. Details: {found_details}"
-                spoken = f"{target} mil gaya! Camera ko target par center kar diya hai."
+                import re
+                match = re.search(r"MATCHED_TARGET=(.*?)\\.", found_details)
+                found_target = match.group(1).strip() if match else target
+                with self._lock:
+                    remaining = [t for t in self._targets if t.casefold() != found_target.casefold()]
+                if remaining:
+                    reverted_msg = f"FOUND_ONE: '{found_target}' found. Other queued target(s) remain unsearched: {remaining}. Ask user whether to continue."
+                    spoken = f"{found_target} mil gaya! Kya baaki {', '.join(remaining)} bhi dhoondhun?"
+                else:
+                    reverted_msg = f"FOUND: '{found_target}' was found and framed in the center of view. Details: {found_details}"
+                    spoken = f"{found_target} mil gaya! Camera ko target par center kar diya hai."
             else:
-                reverted_msg = f"NOT_FOUND: '{target}' was not found after scanning the entire physical span from end to end."
-                spoken = f"Pure kamre me dono taraf dekhne par bhi {target} nahi mila."
+                with self._lock:
+                    all_targets = list(self._targets)
+                reverted_msg = f"NOT_FOUND: {all_targets} were not found after scanning the entire physical span."
+                spoken = f"Pure kamre me dono taraf dekhne par bhi {', '.join(all_targets)} nahi mile."
 
         except Exception as e:
             logger.error(f"[Subagent] Fatal error during search sweep: {e}")
@@ -1094,6 +1193,8 @@ class GeminiSubagent:
         finally:
             with self._lock:
                 self._is_busy = False
+                self._search_state = "stopped" if self._stop_event.is_set() else ("found" if found else "completed")
+                self._last_outcome = reverted_msg
             lan_engine.record_agent_working(False, "gemini_subagent")
             logger.info(f"[Subagent] Search finished. Outcome: {reverted_msg}")
             if on_finish:
@@ -1163,11 +1264,30 @@ class GeminiLiveBridge:
                 "properties": {
                     "search_entity_description": {
                         "type": "STRING",
-                        "description": "ढूँढने वाली वस्तु या व्यक्ति का विवरण (जैसे 'a person / man in the room', 'keys on the table')."
+                        "description": "Object/person to find. If search is active, merge this target into the running search instead of refusing it."
+                    },
+                    "start_direction": {
+                        "type": "STRING",
+                        "enum": ["left", "right"],
+                        "description": "Horizontal direction to start/exhaust first. Honor explicit direction instructions; default right."
                     }
                 },
                 "required": ["search_entity_description"]
             }
+        )
+
+        stop_search_decl = types.FunctionDeclaration(
+            name="stop_search",
+            description="Stop/cancel the active autonomous visual search immediately when the user asks to stop searching. Do not call for progress questions.",
+            behavior="NON_BLOCKING",
+            parameters={"type": "OBJECT", "properties": {}}
+        )
+
+        search_status_decl = types.FunctionDeclaration(
+            name="get_search_status",
+            description="Return authoritative active-search status when asked whether the search is underway, found something, or completed. Never infer completion from repeated status questions.",
+            behavior="NON_BLOCKING",
+            parameters={"type": "OBJECT", "properties": {}}
         )
 
         camera_move_decl = types.FunctionDeclaration(
@@ -1215,6 +1335,8 @@ class GeminiLiveBridge:
 
         return [types.Tool(function_declarations=[
             spawn_subagent_decl,
+            stop_search_decl,
+            search_status_decl,
             camera_move_decl,
             camera_observe_decl,
         ])]
@@ -1263,21 +1385,25 @@ class GeminiLiveBridge:
 
         if name == "spawn_subagent":
             target = args.get("search_entity_description", "target")
+            direction = args.get("start_direction", "right")
             started = self.subagent.start_search(
                 target_description=target,
-                on_finish=self._on_subagent_finish
+                on_finish=self._on_subagent_finish,
+                start_direction=direction
             )
-            if started:
-                response_dict = {
-                    "status": "search_started",
-                    "target": target,
-                    "message": f"खोज शुरू हो गई है। बैकग्राउंड एजेंट कमरे में '{target}' को ढूँढ रहा है।"
-                }
-            else:
-                response_dict = {
-                    "status": "busy",
-                    "message": f"'{self.subagent.get_target()}' की खोज पहले से जारी है।"
-                }
+            response_dict = {
+                "status": "search_started_or_target_merged",
+                "targets": self.subagent.get_target(),
+                "direction": direction,
+                "message": "Search started or target merged into the active search. Confirmed live state is available from get_search_status."
+            }
+
+        elif name == "stop_search":
+            stopped = self.subagent.stop_search()
+            response_dict = {"status": "stop_requested" if stopped else "not_running", "message": "Stop requested; scan is incomplete." if stopped else "No search is running."}
+
+        elif name == "get_search_status":
+            response_dict = {"status": self.subagent.get_status()}
 
         elif name == "camera_move":
             direction = args.get("direction", "left")
