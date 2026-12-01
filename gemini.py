@@ -710,6 +710,7 @@ class GeminiSubagent:
         self._start_direction = "right"
         self._direction_override: Optional[str] = None
         self._stop_event = threading.Event()
+        self._direction_event = threading.Event()
         self._search_state = "idle"
         self._last_outcome = ""
         self._search_thread: Optional[threading.Thread] = None
@@ -759,6 +760,11 @@ class GeminiSubagent:
             if not self._is_busy:
                 return False
             self._direction_override = direction
+            self._direction_event.set()
+        try:
+            lan_engine.stop_tracked_move(self.cam, send_hardware_stop=True)
+        except Exception as e:
+            logger.warning(f"[Subagent] Could not immediately stop PTZ before direction change: {e}")
         logger.info(f"[Subagent] Live direction override requested: {direction.upper()}")
         return True
 
@@ -767,6 +773,10 @@ class GeminiSubagent:
             if not self._is_busy:
                 return False
             self._stop_event.set()
+        try:
+            lan_engine.stop_tracked_move(self.cam, send_hardware_stop=True)
+        except Exception as e:
+            logger.warning(f"[Subagent] Hardware PTZ stop failed during cancellation: {e}")
         logger.info("[Subagent] User requested immediate search cancellation.")
         return True
 
@@ -800,6 +810,7 @@ class GeminiSubagent:
                 return True
             self._is_busy = True
             self._stop_event.clear()
+            self._direction_event.clear()
             self._targets = [target_description] if target_description else []
             self._current_target = target_description
             self._start_direction = start_direction
@@ -1013,7 +1024,10 @@ class GeminiSubagent:
                     logger.info(f"[Subagent] Moving {sweep_direction} (step {right_steps})...")
                     if not self.should_continue(): break
                     move_camera(self.cam, direction=sweep_direction, duration_ms=1000, speed=8)
-                    if self._stop_event.wait(1.3): break
+                    if self._direction_event.wait(1.3):
+                        self._direction_event.clear()
+                        continue
+                    if self._stop_event.is_set(): break
 
                     curr_snap = capture_camera_snapshot(self.cam)
                     if not curr_snap:
