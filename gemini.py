@@ -620,7 +620,7 @@ class GeminiCameraSpeaker:
     def _ensure_socket(self) -> bool:
         if self.socket:
             return True
-        if self.available is False:
+        if self.available is False or self._stop_requested.is_set():
             return False
         try:
             sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -628,7 +628,7 @@ class GeminiCameraSpeaker:
             sock.connect((self.camera_ip, self.PORT))
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             with self.lock:
-                if self.available is False:
+                if self.available is False or self._stop_requested.is_set():
                     sock.close()
                     return False
                 self.socket = sock
@@ -717,7 +717,7 @@ class GeminiCameraSpeaker:
                         try:
                             sock.sendall(chunk)
                             self.last_sent_time = time.time()
-                        except OSError:
+                        except Exception:
                             # A user/server barge-in may have requested closure while
                             # sendall was in progress. That is not a speaker failure.
                             send_failed = not self._stop_requested.is_set() and self.socket is sock
@@ -760,6 +760,7 @@ class GeminiSubagent:
         self._targets: list[str] = []
         self._late_targets: set[str] = set()
         self._search_phase = "idle"
+        self._span2_steps = 0
         self._start_direction = "right"
         self._current_direction = "right"
         self._direction_override: Optional[str] = None
@@ -867,7 +868,7 @@ class GeminiSubagent:
                 if target_description and target_description.casefold() not in {t.casefold() for t in self._targets}:
                     self._targets.append(target_description)
                     self._current_target = ", ".join(self._targets)
-                    if self._search_phase == "span2":
+                    if self._search_phase == "span2" and self._span2_steps > 0:
                         self._late_targets.add(target_description.casefold())
                     logger.info(f"[Subagent] Added target to active search: {target_description}")
                 if explicit_direction:
@@ -1150,12 +1151,15 @@ class GeminiSubagent:
             # 3. Span Direction 2: Reverse and pan LEFT until physical mechanical endstop on the other side
             if not found and not quota_exhausted:
                 with self._lock:
-                    self._search_phase = "span2"
+                    self._search_phase = "span2_starting"
+                    self._span2_steps = 0
                 sweep_direction = "left" if sweep_direction == "right" else "right"
                 with self._lock:
                     self._current_direction = sweep_direction
                 logger.info(f"[Subagent] Reversing direction: panning {sweep_direction.upper()} across entire room span...")
                 prev_snap = capture_camera_snapshot(self.cam)
+                with self._lock:
+                    self._search_phase = "span2"
                 left_steps = 0
                 left_stall_streak = 0
 
@@ -1194,6 +1198,8 @@ class GeminiSubagent:
                             logger.debug(f"[Subagent] {sweep_direction.title()} step {left_steps} confirmed move ({reason})")
 
                     prev_snap = curr_snap
+                    with self._lock:
+                        self._span2_steps += 1
                     is_hit, details, box = check_frame_for_target(curr_snap, f"panning {sweep_direction} step {left_steps}")
                     if quota_exhausted or details == "QUOTA_EXHAUSTED":
                         quota_exhausted = True
@@ -1306,12 +1312,14 @@ class GeminiSubagent:
                     unsearched = [t for t in all_targets if t.casefold() in self._late_targets]
                     searched = [t for t in all_targets if t.casefold() not in self._late_targets]
                 if unsearched:
+                    searched_text = f"{searched} were not found in the completed sweep. " if searched else ""
                     reverted_msg = (
-                        f"PARTIAL_NOT_FOUND: {searched} were not found in the completed sweep. "
+                        f"PARTIAL_NOT_FOUND: {searched_text}"
                         f"These target(s) were added after the final sweep was already underway and remain unsearched: {unsearched}."
                     )
                     spoken = (
-                        f"{', '.join(searched)} नहीं मिले। {', '.join(unsearched)} को खोज में देर से जोड़ा गया था, "
+                        (f"{', '.join(searched)} नहीं मिले। " if searched else "")
+                        + f"{', '.join(unsearched)} को खोज में देर से जोड़ा गया था, "
                         "इसलिए उनकी पूरी जाँच अभी बाकी है।"
                     )
                 else:
