@@ -830,6 +830,10 @@ class GeminiSubagent:
         with self._lock:
             return self._is_busy
 
+    def is_centering(self) -> bool:
+        with self._lock:
+            return self._is_busy and self._search_phase == "centering"
+
     def get_target(self) -> str:
         with self._lock:
             return ", ".join(self._targets) if self._targets else self._current_target
@@ -1703,10 +1707,14 @@ class GeminiLiveBridge:
                 start_direction=direction
             )
             response_dict = {
-                "status": "search_started_or_target_merged",
+                "status": "search_started_or_target_merged" if started else "rejected_centering_in_progress",
                 "targets": self.subagent.get_target(),
                 "direction": direction,
-                "message": "खोज शुरू की गई है या लक्ष्य चल रही खोज में जोड़ दिया गया है। वास्तविक स्थिति get_search_status से मिलेगी।"
+                "message": (
+                    "खोज शुरू की गई है या लक्ष्य चल रही खोज में जोड़ दिया गया है। वास्तविक स्थिति get_search_status से मिलेगी।"
+                    if started else
+                    "लक्ष्य मिल चुका है और कैमरा उसे केंद्रित कर रहा है; इस चरण में नई खोज या लक्ष्य जोड़ना स्वीकार नहीं किया गया।"
+                )
             }
 
         elif name == "stop_search":
@@ -1720,9 +1728,16 @@ class GeminiLiveBridge:
             direction = args.get("direction", "")
             changed = self.subagent.request_direction(direction)
             response_dict = {
-                "status": "direction_change_accepted" if changed else "no_active_search",
+                "status": "direction_change_accepted" if changed else (
+                    "rejected_centering_in_progress" if self.subagent.is_centering() else "no_active_search"
+                ),
                 "direction": direction,
-                "message": f"अब खोज {direction} दिशा में आगे बढ़ेगी।" if changed else "अभी कोई खोज जारी नहीं है।"
+                "message": (
+                    f"अब खोज {direction} दिशा में आगे बढ़ेगी।" if changed else
+                    "लक्ष्य मिल चुका है और कैमरा उसे केंद्रित कर रहा है; दिशा परिवर्तन स्वीकार नहीं किया गया।"
+                    if self.subagent.is_centering() else
+                    "अभी कोई खोज जारी नहीं है।"
+                )
             }
 
         elif name == "camera_move":
