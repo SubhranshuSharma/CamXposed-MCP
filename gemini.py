@@ -825,9 +825,10 @@ class GeminiSubagent:
     def get_status(self) -> str:
         with self._lock:
             if self._is_busy:
+                direction_hindi = "बाएँ" if self._current_direction == "left" else "दाएँ"
                 return (
                     f"खोज जारी है। लक्ष्य: {', '.join(self._targets)}; "
-                    f"वर्तमान दिशा: {self._current_direction}। खोज अभी पूरी नहीं हुई है।"
+                    f"वर्तमान दिशा: {direction_hindi}। खोज अभी पूरी नहीं हुई है।"
                 )
             outcome = self._last_outcome
             if not outcome:
