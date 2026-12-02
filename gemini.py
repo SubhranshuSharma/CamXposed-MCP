@@ -865,18 +865,15 @@ class GeminiSubagent:
         direction = direction.lower().strip()
         if direction not in ("left", "right"):
             return False
+        # Keep the phase check, motor stop, and event publication atomic with
+        # respect to the worker entering centering.
         with self._lock:
             if not self._is_busy or self._search_phase == "centering":
                 return False
-        # Stop the currently tracked move before publishing the override. The
-        # worker cannot consume the new direction and launch its next move early.
-        try:
-            lan_engine.stop_tracked_move(self.cam, send_hardware_stop=True)
-        except Exception as e:
-            logger.warning(f"[Subagent] Could not immediately stop PTZ before direction change: {e}")
-        with self._lock:
-            if not self._is_busy or self._search_phase == "centering":
-                return False
+            try:
+                lan_engine.stop_tracked_move(self.cam, send_hardware_stop=True)
+            except Exception as e:
+                logger.warning(f"[Subagent] Could not immediately stop PTZ before direction change: {e}")
             self._direction_override = direction
             self._current_direction = direction
             self._direction_event.set()
@@ -955,8 +952,13 @@ class GeminiSubagent:
                         self._late_targets.add(target_description.casefold())
                     logger.info(f"[Subagent] Added target to active search: {target_description}")
                 if explicit_direction:
+                    try:
+                        lan_engine.stop_tracked_move(self.cam, send_hardware_stop=True)
+                    except Exception as e:
+                        logger.warning(f"[Subagent] Could not stop PTZ for merged-search direction change: {e}")
                     self._direction_override = explicit_direction
                     self._current_direction = explicit_direction
+                    self._direction_event.set()
                     stop_for_steering = True
             else:
                 start_direction = explicit_direction or "right"
@@ -975,13 +977,6 @@ class GeminiSubagent:
                 start_new = True
 
         if stop_for_steering:
-            try:
-                lan_engine.stop_tracked_move(self.cam, send_hardware_stop=True)
-            except Exception as e:
-                logger.warning(f"[Subagent] Could not stop PTZ for merged-search direction change: {e}")
-            with self._lock:
-                if self._is_busy:
-                    self._direction_event.set()
             logger.info(f"[Subagent] Applied explicit live direction: {explicit_direction.upper()}")
 
         if not start_new:
