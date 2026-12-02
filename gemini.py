@@ -591,10 +591,29 @@ class GeminiCameraSpeaker:
         self.is_playing = False
         self.last_sent_time = 0.0
         self.stream_task: Optional[asyncio.Task] = None
+        # None until the startup connectivity check; False means output is unavailable.
+        self.available: Optional[bool] = None
+
+    def initialize(self) -> bool:
+        """Checks the camera's speaker channel once before starting the voice session."""
+        if self._ensure_socket():
+            self.available = True
+            return True
+        self.available = False
+        logger.warning(
+            f"Camera speaker channel unavailable (TCP {self.PORT}). "
+            "Voice responses will remain silent, but microphone input and camera controls "
+            "will continue to work."
+        )
+        return False
 
     def is_actively_playing(self, cooldown_s: float = 0.35) -> bool:
         """Returns True if speaker is transmitting audio or has played audio within cooldown_s."""
+        if self.available is False:
+            return False
         with self.lock:
+            if self.available is False:
+                return False
             if self.is_playing or len(self.queue) > 0:
                 return True
         return (time.time() - self.last_sent_time) < cooldown_s
@@ -602,6 +621,8 @@ class GeminiCameraSpeaker:
     def _ensure_socket(self) -> bool:
         if self.socket:
             return True
+        if self.available is False:
+            return False
         try:
             sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             sock.settimeout(2.0)
@@ -612,7 +633,7 @@ class GeminiCameraSpeaker:
             logger.info(f"Connected to camera speaker TCP {self.PORT} on {self.camera_ip}")
             return True
         except Exception as e:
-            logger.warning(f"Could not connect to camera speaker TCP {self.PORT}: {e}")
+            logger.debug(f"Camera speaker TCP {self.PORT} is unavailable: {e}")
             self.socket = None
             self.is_playing = False
             return False
@@ -637,7 +658,7 @@ class GeminiCameraSpeaker:
 
     def enqueue_pcm_24k(self, pcm_24k: bytes):
         """Converts 24kHz 16-bit PCM to 8kHz A-law and queues for transmission."""
-        if not pcm_24k:
+        if not pcm_24k or self.available is False:
             return
         try:
             pcm_8k, self.resampler_state = audioop.ratecv(
@@ -653,6 +674,10 @@ class GeminiCameraSpeaker:
     async def playback_loop(self):
         """Sends queued A-law audio in 20ms chunks (160 bytes) to maintain real-time pacing."""
         while self.running:
+            if self.available is False:
+                await asyncio.sleep(0.1)
+                continue
+
             chunk = None
             with self.lock:
                 if len(self.queue) >= 160:
@@ -674,8 +699,12 @@ class GeminiCameraSpeaker:
                     self.socket.sendall(chunk)
                     self.last_sent_time = time.time()
                 except Exception as e:
-                    logger.warning(f"Speaker send error: {e}; releasing socket")
+                    logger.warning(
+                        f"Camera speaker channel failed during transmission ({e}). "
+                        "Disabling voice output; microphone input and camera controls will continue."
+                    )
                     self.stop_playback("send_error")
+                    self.available = False
 
                 await asyncio.sleep(0.019)  # Paced for 20ms playback
             else:
@@ -1539,6 +1568,9 @@ class GeminiLiveBridge:
         rtsp_url = f"rtsp://{user}:{pwd}@{self.camera_ip}:554/ch0_0.264"
 
         self.speaker = GeminiCameraSpeaker(camera_ip=self.camera_ip)
+        # Speaker output is optional: probe it before the Live session, but do not
+        # let a missing talkback service prevent microphone input or camera control.
+        await asyncio.to_thread(self.speaker.initialize)
         asyncio.create_task(self.speaker.playback_loop())
 
         self.mic = GeminiCameraMicCapture(
