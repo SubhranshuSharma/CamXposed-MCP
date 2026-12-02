@@ -1395,6 +1395,43 @@ class GeminiSubagent:
             spoken = f"खोज के दौरान समस्या आई: {e}"
         finally:
             with self._lock:
+                # Reconcile the final target list while holding the same lock that
+                # marks the worker idle. A target merged after the earlier result
+                # snapshot must never disappear from the authoritative outcome.
+                if not quota_exhausted and not self._stop_event.is_set():
+                    final_targets = list(self._targets)
+                    if found:
+                        remaining = [t for t in final_targets if t.casefold() != found_target.casefold()]
+                        if remaining:
+                            reverted_msg = (
+                                f"FOUND_ONE: '{found_target}' found. "
+                                f"Other queued target(s) remain unsearched: {remaining}. Ask user whether to continue."
+                            )
+                            spoken = f"{found_target} मिल गया! क्या मैं बाकी {', '.join(remaining)} को भी खोजूँ?"
+                        else:
+                            reverted_msg = (
+                                f"FOUND: '{found_target}' was found and framed in the center of view. "
+                                f"Details: {found_details}"
+                            )
+                            spoken = f"{found_target} मिल गया! कैमरे को उस पर केंद्रित कर दिया है।"
+                    else:
+                        unsearched = [t for t in final_targets if t.casefold() in self._late_targets]
+                        searched = [t for t in final_targets if t.casefold() not in self._late_targets]
+                        if unsearched:
+                            searched_text = f"{searched} were not found in the completed sweep. " if searched else ""
+                            reverted_msg = (
+                                f"PARTIAL_NOT_FOUND: {searched_text}"
+                                f"These target(s) were added after the final sweep was already underway and remain unsearched: {unsearched}."
+                            )
+                            spoken = (
+                                (f"{', '.join(searched)} नहीं मिले। " if searched else "")
+                                + f"{', '.join(unsearched)} को खोज में देर से जोड़ा गया था, "
+                                "इसलिए उनकी पूरी जाँच अभी बाकी है।"
+                            )
+                        else:
+                            reverted_msg = f"NOT_FOUND: {final_targets} were not found after scanning the entire physical span."
+                            spoken = f"पूरे कमरे में दोनों तरफ देखने पर भी {', '.join(final_targets)} नहीं मिले।"
+
                 self._is_busy = False
                 self._search_phase = "idle"
                 self._search_state = "stopped" if self._stop_event.is_set() else ("found" if found else "completed")
