@@ -814,13 +814,18 @@ class GeminiSubagent:
         with self._lock:
             if not self._is_busy:
                 return False
-            self._direction_override = direction
-            self._current_direction = direction
-            self._direction_event.set()
+        # Stop the currently tracked move before publishing the override. The
+        # worker cannot consume the new direction and launch its next move early.
         try:
             lan_engine.stop_tracked_move(self.cam, send_hardware_stop=True)
         except Exception as e:
             logger.warning(f"[Subagent] Could not immediately stop PTZ before direction change: {e}")
+        with self._lock:
+            if not self._is_busy:
+                return False
+            self._direction_override = direction
+            self._current_direction = direction
+            self._direction_event.set()
         logger.info(f"[Subagent] Live direction override requested: {direction.upper()}")
         return True
 
@@ -845,6 +850,8 @@ class GeminiSubagent:
         # Consume the override and wake-up signal atomically; otherwise a stale
         # Event can make the next movement skip its settle/frame-inspection delay.
         with self._lock:
+            if not self._direction_event.is_set():
+                return None
             direction = self._direction_override
             self._direction_override = None
             self._direction_event.clear()
@@ -874,7 +881,6 @@ class GeminiSubagent:
                 if explicit_direction:
                     self._direction_override = explicit_direction
                     self._current_direction = explicit_direction
-                    self._direction_event.set()
                     stop_for_steering = True
             else:
                 start_direction = explicit_direction or "right"
@@ -897,6 +903,9 @@ class GeminiSubagent:
                 lan_engine.stop_tracked_move(self.cam, send_hardware_stop=True)
             except Exception as e:
                 logger.warning(f"[Subagent] Could not stop PTZ for merged-search direction change: {e}")
+            with self._lock:
+                if self._is_busy:
+                    self._direction_event.set()
             logger.info(f"[Subagent] Applied explicit live direction: {explicit_direction.upper()}")
 
         if not start_new:
