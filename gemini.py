@@ -1124,7 +1124,8 @@ class GeminiSubagent:
                     if not self.should_continue(): break
                     move_camera(self.cam, direction=sweep_direction, duration_ms=1000, speed=8)
                     if self._direction_event.wait(1.3):
-                        self._direction_event.clear()
+                        # Consume the override and clear its Event atomically at
+                        # the top of the next iteration; don't erase a newer request.
                         continue
                     if self._stop_event.is_set(): break
 
