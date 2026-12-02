@@ -1401,7 +1401,11 @@ class GeminiSubagent:
                 # Reconcile the final target list while holding the same lock that
                 # marks the worker idle. A target merged after the earlier result
                 # snapshot must never disappear from the authoritative outcome.
-                if not quota_exhausted and not self._stop_event.is_set():
+                if (
+                    not quota_exhausted
+                    and not self._stop_event.is_set()
+                    and not reverted_msg.startswith("ERROR:")
+                ):
                     final_targets = list(self._targets)
                     if found:
                         remaining = [t for t in final_targets if t.casefold() != found_target.casefold()]
