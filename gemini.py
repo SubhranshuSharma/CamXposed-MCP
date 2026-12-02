@@ -167,8 +167,11 @@ LIVE_SYSTEM_INSTRUCTION = """
 3. सामने देखना (camera_observe):
    अगर उपयोगकर्ता पूछे कि "सामने क्या दिख रहा है?", तो `camera_observe` का उपयोग करें।
 
-4. खोज के दौरान बातचीत:
-   जब सबएजेंट कमरे में खोज रहा हो, तब भी आप उपयोगकर्ता से बातें कर सकते हैं। खोज पूरी होने पर आपको सूचना मिलेगी, जिसे आप हिन्दी में बोलकर बताएँगे।
+4. खोज के नियंत्रण के विशेष नियम:
+   - उपयोगकर्ता खोज रोकने को कहे तो stop_search चलाएँ; यह तुरंत मोटर रोककर खोज रद्द करता है।
+   - उपयोगकर्ता खोज की स्थिति पूछे तो get_search_status चलाएँ; केवल अनुमान लगाकर खोज पूरी न बताएँ।
+   - उपयोगकर्ता चल रही खोज में बाएँ या दाएँ मुड़ने को कहे तो set_search_direction चलाएँ। यह केवल खोज के स्कैन चरणों में लागू है; लक्ष्य मिलने और कैमरा केंद्रित करने के बाद दिशा बदलने का अनुरोध स्वीकार न करें।
+   - खोज के दौरान बातचीत जारी रखें; खोज पूरी होने पर सबएजेंट के प्रामाणिक परिणाम के आधार पर हिन्दी में बताएँ।
 """
 
 SUBAGENT_SYSTEM_INSTRUCTION = """
@@ -590,6 +593,7 @@ class GeminiCameraSpeaker:
         self.resampler_state = None
         self.is_playing = False
         self.last_sent_time = 0.0
+        self.last_enqueue_time = 0.0
         self.stream_task: Optional[asyncio.Task] = None
         # None until the startup connectivity check; False means output is unavailable.
         self.available: Optional[bool] = None
@@ -659,6 +663,7 @@ class GeminiCameraSpeaker:
         with self.lock:
             self.is_playing = False
             self.queue.clear()
+            self.last_enqueue_time = 0.0
             sock, self.socket = self.socket, None
             if sock:
                 try:
@@ -688,6 +693,7 @@ class GeminiCameraSpeaker:
             with self.lock:
                 self._stop_requested.clear()
                 self.queue.extend(alaw_8k)
+                self.last_enqueue_time = time.time()
                 self.is_playing = True
         except Exception as e:
             logger.warning(f"Audio conversion error: {e}")
@@ -704,6 +710,12 @@ class GeminiCameraSpeaker:
                 if len(self.queue) >= 160:
                     chunk = bytes(self.queue[:160])
                     del self.queue[:160]
+                    self.is_playing = True
+                elif 0 < len(self.queue) < 160 and (time.time() - self.last_enqueue_time) >= 0.10:
+                    # Flush the final partial 20 ms A-law frame after the stream
+                    # has gone quiet. 0xD5 is the G.711 A-law silence code.
+                    chunk = bytes(self.queue) + (b"\xD5" * (160 - len(self.queue)))
+                    self.queue.clear()
                     self.is_playing = True
                 elif len(self.queue) == 0:
                     self.is_playing = False
@@ -854,7 +866,7 @@ class GeminiSubagent:
         if direction not in ("left", "right"):
             return False
         with self._lock:
-            if not self._is_busy:
+            if not self._is_busy or self._search_phase == "centering":
                 return False
         # Stop the currently tracked move before publishing the override. The
         # worker cannot consume the new direction and launch its next move early.
@@ -863,7 +875,7 @@ class GeminiSubagent:
         except Exception as e:
             logger.warning(f"[Subagent] Could not immediately stop PTZ before direction change: {e}")
         with self._lock:
-            if not self._is_busy:
+            if not self._is_busy or self._search_phase == "centering":
                 return False
             self._direction_override = direction
             self._current_direction = direction
@@ -899,6 +911,26 @@ class GeminiSubagent:
             self._direction_event.clear()
             return direction
 
+    @staticmethod
+    def _resolve_matched_target(
+        matched_target: str, details: str, targets: list[str]
+    ) -> Optional[str]:
+        """Return a requested target only when the model's match is unambiguous."""
+        target_by_key = {target.casefold(): target for target in targets}
+        normalized_match = (matched_target or "").strip().casefold()
+        if normalized_match in target_by_key:
+            return target_by_key[normalized_match]
+
+        detail_matches = [
+            target for target in targets
+            if target.casefold() in (details or "").casefold()
+        ]
+        if len(detail_matches) == 1:
+            return detail_matches[0]
+        if len(targets) == 1:
+            return targets[0]
+        return None
+
     def start_search(
         self,
         target_description: str,
@@ -914,6 +946,8 @@ class GeminiSubagent:
         stop_for_steering = False
         with self._lock:
             if self._is_busy:
+                if self._search_phase == "centering":
+                    return False
                 if target_description and target_description.casefold() not in {t.casefold() for t in self._targets}:
                     self._targets.append(target_description)
                     self._current_target = ", ".join(self._targets)
@@ -1056,6 +1090,7 @@ class GeminiSubagent:
 
                             raw_text = (response.text or "").strip()
                             parsed_box = None
+                            matched_target = ""
                             try:
                                 json_candidate = raw_text
                                 if "```" in raw_text:
@@ -1095,12 +1130,27 @@ class GeminiSubagent:
                                     status = "NOT_FOUND"
                                 details = raw_text
                                 parsed_box = None
+                                partial_match = re.search(
+                                    r'["\']matched_target["\']\s*:\s*["\']([^"\']*)',
+                                    raw_text,
+                                    re.IGNORECASE,
+                                )
+                                if partial_match:
+                                    matched_target = partial_match.group(1).strip()
 
                             if status == "FOUND":
                                 with self._lock:
                                     targets_now = list(self._targets)
-                                if matched_target.casefold() not in {t.casefold() for t in targets_now}:
-                                    matched_target = next((t for t in targets_now if t.casefold() in details.casefold()), targets_now[0] if targets_now else target)
+                                resolved_target = self._resolve_matched_target(
+                                    matched_target, details, targets_now
+                                )
+                                if not resolved_target:
+                                    logger.warning(
+                                        "[Subagent] Model reported FOUND but target identity was ambiguous; "
+                                        "discarding unverified match."
+                                    )
+                                    return False, f"AMBIGUOUS_MATCH: {details}", None
+                                matched_target = resolved_target
                                 details = f"MATCHED_TARGET_JSON={json.dumps(matched_target, ensure_ascii=False)} | {details}"
                             logger.info(f"[Subagent] Step {step_count} ({context_desc}, {model}): status={status}, box={parsed_box} | {details}")
                             if status == "FOUND":
@@ -1211,7 +1261,7 @@ class GeminiSubagent:
                         break
 
             # 3. Span Direction 2: Reverse and pan LEFT until physical mechanical endstop on the other side
-            if not found and not quota_exhausted:
+            if not found and not quota_exhausted and self.should_continue():
                 with self._lock:
                     self._search_phase = "span2_starting"
                     self._span2_steps = 0
@@ -1219,9 +1269,10 @@ class GeminiSubagent:
                 with self._lock:
                     self._current_direction = sweep_direction
                 logger.info(f"[Subagent] Reversing direction: panning {sweep_direction.upper()} across entire room span...")
-                prev_snap = capture_camera_snapshot(self.cam)
+                prev_snap = capture_camera_snapshot(self.cam) if self.should_continue() else None
                 with self._lock:
-                    self._search_phase = "span2"
+                    if not self._stop_event.is_set():
+                        self._search_phase = "span2"
                 left_steps = 0
                 left_stall_streak = 0
 
@@ -1280,6 +1331,9 @@ class GeminiSubagent:
 
             # 4. Fine-Tuned Centering: Adjust camera so target is in the middle 50% of the frame [250, 750]
             if found and not quota_exhausted and self.should_continue():
+                with self._lock:
+                    if self._is_busy and not self._stop_event.is_set():
+                        self._search_phase = "centering"
                 logger.info("[Subagent] Checking target framing to ensure it is within middle 50% of the frame...")
                 if not found_box and latest_snap:
                     localized, localization_details, localized_box = check_frame_for_target(latest_snap, "centering box localization")
