@@ -1006,6 +1006,11 @@ class GeminiSubagent:
                 step_count += 1
                 with self._lock:
                     active_targets = list(self._targets)
+                    if self._search_phase == "span2" and context_desc.startswith("panning "):
+                        # This lock defines the exact coverage boundary: targets
+                        # added after this snapshot are late; earlier ones are in
+                        # the prompt for this frame and the rest of the full sweep.
+                        self._span2_steps += 1
                 target_text = ", ".join(active_targets) if active_targets else target
                 prompt = (
                     f"You are an autonomous visual search agent searching for ANY of these targets: {target_text} in this room snapshot ({context_desc}).\n"
@@ -1261,8 +1266,6 @@ class GeminiSubagent:
                             logger.debug(f"[Subagent] {sweep_direction.title()} step {left_steps} confirmed move ({reason})")
 
                     prev_snap = curr_snap
-                    with self._lock:
-                        self._span2_steps += 1
                     is_hit, details, box = check_frame_for_target(curr_snap, f"panning {sweep_direction} step {left_steps}")
                     if quota_exhausted or details == "QUOTA_EXHAUSTED":
                         quota_exhausted = True
