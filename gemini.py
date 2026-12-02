@@ -702,6 +702,11 @@ class GeminiCameraSpeaker:
                     loop = asyncio.get_running_loop()
                     connected = await loop.run_in_executor(None, self._ensure_socket)
                     if not connected:
+                        if self._stop_requested.is_set():
+                            # The queued packet was discarded by a normal barge-in.
+                            # Do not turn an intentional stop into a permanent failure.
+                            await asyncio.sleep(0.02)
+                            continue
                         self.available = False
                         self.stop_playback("reconnect_failed")
                         logger.error(
