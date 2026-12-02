@@ -622,6 +622,7 @@ class GeminiCameraSpeaker:
             return True
         if self.available is False or self._stop_requested.is_set():
             return False
+        sock: Optional[socket.socket] = None
         try:
             sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             sock.settimeout(2.0)
@@ -639,10 +640,11 @@ class GeminiCameraSpeaker:
             if self._stop_requested.is_set():
                 # A concurrent barge-in may cancel a reconnect attempt. Keep the
                 # channel retryable; a later audio enqueue clears this stop flag.
-                try:
-                    sock.close()
-                except Exception:
-                    pass
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except Exception:
+                        pass
                 return False
             logger.debug(f"Camera speaker TCP {self.PORT} is unavailable: {e}")
             with self.lock:
