@@ -601,8 +601,7 @@ class GeminiCameraSpeaker:
             return True
         self.available = False
         logger.error(
-            f"🔇 CAMERA SPEAKER UNAVAILABLE — TCP PORT {self.PORT} IS NOT OPEN. "
-            "Switching to text-only console output. Microphone listening and camera controls remain active."
+            "🔇 AUDIO BACKCHANNEL INJECTION UNAVAILABLE. Gemini responses will be shown in the console; microphone listening and camera controls remain active."
         )
         return False
 
@@ -694,8 +693,7 @@ class GeminiCameraSpeaker:
                     if not connected:
                         self.available = False
                         logger.error(
-                            f"🔇 CAMERA SPEAKER LOST — TCP PORT {self.PORT}. "
-                            "Switching to text-only console output. Microphone listening and camera controls remain active."
+                            "🔇 AUDIO BACKCHANNEL INJECTION UNAVAILABLE. Gemini responses will be shown in the console; microphone listening and camera controls remain active."
                         )
                         await asyncio.sleep(0.05)
                         continue
@@ -705,8 +703,7 @@ class GeminiCameraSpeaker:
                     self.last_sent_time = time.time()
                 except Exception as e:
                     logger.error(
-                        f"🔇 CAMERA SPEAKER CONNECTION LOST ({e}). "
-                        "Switching to text-only console output. Microphone listening and camera controls remain active."
+                        "🔇 AUDIO BACKCHANNEL INJECTION UNAVAILABLE. Gemini responses will be shown in the console; microphone listening and camera controls remain active."
                     )
                     self.stop_playback("send_error")
                     self.available = False
