@@ -636,6 +636,7 @@ class GeminiCameraSpeaker:
             logger.debug(f"Camera speaker TCP {self.PORT} is unavailable: {e}")
             self.socket = None
             self.is_playing = False
+            self.available = False
             return False
 
     def stop_playback(self, reason: str = "barge_in"):
