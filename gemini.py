@@ -718,7 +718,7 @@ class GeminiCameraSpeaker:
                 send_failed = False
                 with self.lock:
                     sock = self.socket
-                if sock is not None and self.available is not False:
+                if sock is not None and self.available is not False and not self._stop_requested.is_set():
                     try:
                         # Do not hold the lifecycle lock across network I/O: a barge-in
                         # must be able to shutdown/close this socket immediately.
@@ -821,18 +821,20 @@ class GeminiSubagent:
             outcome = self._last_outcome
             if not outcome:
                 return "अभी कोई खोज जारी नहीं है।"
-            if outcome.startswith("FOUND:") or outcome.startswith("FOUND_ONE:"):
-                return f"खोज का परिणाम: {outcome}"
+            if outcome.startswith("FOUND_ONE:"):
+                return "एक लक्ष्य मिल गया है। अन्य जोड़े गए लक्ष्य अभी खोजे जाने बाकी हैं।"
+            if outcome.startswith("FOUND:"):
+                return "लक्ष्य मिल गया है और कैमरे के दृश्य में केंद्रित है।"
             if outcome.startswith("NOT_FOUND:"):
-                return f"खोज पूरी हुई: {outcome}"
+                return "पूरे कमरे की जाँच पूरी हुई, लेकिन बताए गए लक्ष्य नहीं मिले।"
             if outcome.startswith("PARTIAL_NOT_FOUND:"):
-                return f"खोज आंशिक रूप से पूरी हुई: {outcome}"
+                return "खोज आंशिक रूप से पूरी हुई है। देर से जोड़े गए कुछ लक्ष्य अभी पूरी तरह नहीं खोजे गए हैं।"
             if outcome.startswith("STOPPED:"):
-                return f"खोज रोक दी गई: {outcome}"
+                return "उपयोगकर्ता के कहने पर खोज रोक दी गई। कमरे की जाँच अधूरी है।"
             if outcome.startswith("QUOTA_EXHAUSTED:"):
                 return "खोज पूरी नहीं हो सकी क्योंकि Gemini API की सीमा समाप्त हो गई।"
             if outcome.startswith("ERROR:"):
-                return f"खोज के दौरान समस्या आई: {outcome}"
+                return "खोज के दौरान समस्या आई।"
             return outcome
 
     def request_direction(self, direction: str) -> bool:
