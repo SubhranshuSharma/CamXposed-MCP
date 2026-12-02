@@ -692,6 +692,7 @@ class GeminiCameraSpeaker:
                     loop = asyncio.get_running_loop()
                     connected = await loop.run_in_executor(None, self._ensure_socket)
                     if not connected:
+                        self.available = False
                         logger.error(
                             f"🔇 CAMERA SPEAKER LOST — TCP PORT {self.PORT}. "
                             "Switching to text-only console output. Microphone listening and camera controls remain active."
@@ -703,9 +704,9 @@ class GeminiCameraSpeaker:
                     self.socket.sendall(chunk)
                     self.last_sent_time = time.time()
                 except Exception as e:
-                    logger.warning(
-                        f"Camera speaker channel failed during transmission ({e}). "
-                        "Disabling voice output; microphone input and camera controls will continue."
+                    logger.error(
+                        f"🔇 CAMERA SPEAKER CONNECTION LOST ({e}). "
+                        "Switching to text-only console output. Microphone listening and camera controls remain active."
                     )
                     self.stop_playback("send_error")
                     self.available = False
