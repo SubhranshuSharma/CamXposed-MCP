@@ -1154,8 +1154,13 @@ class GeminiSubagent:
                     if not self.should_continue(): break
                     move_camera(self.cam, direction=sweep_direction, duration_ms=1000, speed=8)
                     if self._direction_event.wait(1.3):
-                        # Consume the override and clear its Event atomically at
-                        # the top of the next iteration; don't erase a newer request.
+                        # Stop again here: the worker may have issued its old-
+                        # direction move just after the request thread's first stop.
+                        # The override is consumed atomically at the next loop top.
+                        try:
+                            lan_engine.stop_tracked_move(self.cam, send_hardware_stop=True)
+                        except Exception as e:
+                            logger.warning(f"[Subagent] Could not stop superseded PTZ move: {e}")
                         continue
                     if self._stop_event.is_set(): break
 
@@ -1217,7 +1222,13 @@ class GeminiSubagent:
                     if not self.should_continue(): break
                     move_camera(self.cam, direction=sweep_direction, duration_ms=1000, speed=8)
                     if self._direction_event.wait(1.3):
-                        self._direction_event.clear()
+                        # Stop again here: the worker may have issued its old-
+                        # direction move just after the request thread's first stop.
+                        # The override is consumed atomically at the next loop top.
+                        try:
+                            lan_engine.stop_tracked_move(self.cam, send_hardware_stop=True)
+                        except Exception as e:
+                            logger.warning(f"[Subagent] Could not stop superseded PTZ move: {e}")
                         continue
                     if self._stop_event.is_set(): break
 
