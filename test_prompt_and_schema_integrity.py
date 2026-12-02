@@ -642,7 +642,7 @@ class GeminiConcurrencyRegressionTests(unittest.TestCase):
         speaker.queue = bytearray(b"\\x00" * 320)
         speaker.socket = None
         speaker.is_playing = True
-        speaker.last_enqueue_time = time.time()
+        speaker.last_enqueue_time = 0.0
         speaker._stop_requested = threading.Event()
 
         speaker.stop_playback("test_barge_in")
