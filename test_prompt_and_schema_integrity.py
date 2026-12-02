@@ -658,6 +658,60 @@ class GeminiConcurrencyRegressionTests(unittest.TestCase):
         self.assertIn("fallback_text_buffer.append(output_transcription.text)", source)
         self.assertIn("if self.speaker and self.speaker.available is False:", source)
 
+    def test_malformed_found_json_initializes_and_recovers_matched_target(self):
+        from gemini import GeminiSubagent
+        import inspect
+
+        source = inspect.getsource(GeminiSubagent._search_worker)
+        self.assertIn('matched_target = ""', source)
+        self.assertIn('partial_match = re.search(', source)
+        self.assertIn("self._resolve_matched_target(", source)
+
+    def test_target_resolution_never_guesses_between_multiple_targets(self):
+        from gemini import GeminiSubagent
+
+        resolve = GeminiSubagent._resolve_matched_target
+        targets = ["blue bottle", "red notebook"]
+        self.assertEqual(resolve("BLUE BOTTLE", "", targets), "blue bottle")
+        self.assertEqual(resolve("", "A red notebook is on the desk", targets), "red notebook")
+        self.assertIsNone(resolve("something else", "An object is visible", targets))
+        self.assertEqual(resolve("", "An object is visible", ["single target"]), "single target")
+
+    def test_direction_and_target_merges_are_rejected_during_centering(self):
+        from gemini import GeminiSubagent
+        import threading
+
+        agent = GeminiSubagent.__new__(GeminiSubagent)
+        agent._lock = threading.Lock()
+        agent._is_busy = True
+        agent._search_phase = "centering"
+        self.assertFalse(agent.request_direction("left"))
+        self.assertFalse(agent.start_search("another target"))
+
+    def test_span_two_does_not_begin_after_search_stop(self):
+        from gemini import GeminiSubagent
+        import inspect
+
+        source = inspect.getsource(GeminiSubagent._search_worker)
+        self.assertIn("if not found and not quota_exhausted and self.should_continue():", source)
+        self.assertIn("capture_camera_snapshot(self.cam) if self.should_continue() else None", source)
+
+    def test_partial_alaw_frame_is_flushed_with_silence_padding(self):
+        from gemini import GeminiCameraSpeaker
+        import inspect
+
+        source = inspect.getsource(GeminiCameraSpeaker.playback_loop)
+        self.assertIn("0 < len(self.queue) < 160", source)
+        self.assertIn("b" + '"\\xD5"' + " * (160 - len(self.queue))", source)
+        self.assertIn("self.last_enqueue_time", source)
+
+    def test_live_system_prompt_documents_search_control_tools(self):
+        import gemini
+
+        self.assertIn("stop_search", gemini.LIVE_SYSTEM_INSTRUCTION)
+        self.assertIn("get_search_status", gemini.LIVE_SYSTEM_INSTRUCTION)
+        self.assertIn("set_search_direction", gemini.LIVE_SYSTEM_INSTRUCTION)
+
     def test_centering_wait_is_interruptible(self):
         from gemini import GeminiSubagent
         import inspect
