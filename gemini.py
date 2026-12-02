@@ -593,6 +593,7 @@ class GeminiCameraSpeaker:
         self.stream_task: Optional[asyncio.Task] = None
         # None until the startup connectivity check; False means output is unavailable.
         self.available: Optional[bool] = None
+        self._stop_requested = threading.Event()
 
     def initialize(self) -> bool:
         """Checks the camera's speaker channel once before starting the voice session."""
@@ -626,8 +627,12 @@ class GeminiCameraSpeaker:
             sock.settimeout(2.0)
             sock.connect((self.camera_ip, self.PORT))
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            self.socket = sock
-            self.is_playing = True
+            with self.lock:
+                if self.available is False:
+                    sock.close()
+                    return False
+                self.socket = sock
+                self.is_playing = False
             logger.info(f"Connected to camera speaker TCP {self.PORT} on {self.camera_ip}")
             return True
         except Exception as e:
@@ -639,15 +644,20 @@ class GeminiCameraSpeaker:
 
     def stop_playback(self, reason: str = "barge_in"):
         """Instant audio cut-off and TCP socket release for user barge-in."""
+        self._stop_requested.set()
         with self.lock:
             self.is_playing = False
             self.queue.clear()
-            if self.socket:
+            sock, self.socket = self.socket, None
+            if sock:
                 try:
-                    self.socket.close()
+                    sock.shutdown(socket.SHUT_RDWR)
                 except Exception:
                     pass
-                self.socket = None
+                try:
+                    sock.close()
+                except Exception:
+                    pass
                 logger.info(f"[Barge-in] Cut off speaker output and released TCP {self.PORT} ({reason})")
 
     def close(self):
@@ -665,6 +675,7 @@ class GeminiCameraSpeaker:
             )
             alaw_8k = audioop.lin2alaw(pcm_8k, 2)
             with self.lock:
+                self._stop_requested.clear()
                 self.queue.extend(alaw_8k)
                 self.is_playing = True
         except Exception as e:
@@ -692,16 +703,25 @@ class GeminiCameraSpeaker:
                     connected = await loop.run_in_executor(None, self._ensure_socket)
                     if not connected:
                         self.available = False
+                        self.stop_playback("reconnect_failed")
                         logger.error(
                             "🔇 AUDIO BACKCHANNEL INJECTION UNAVAILABLE. Gemini responses will be shown in the console; microphone listening and camera controls remain active."
                         )
                         await asyncio.sleep(0.05)
                         continue
 
-                try:
-                    self.socket.sendall(chunk)
-                    self.last_sent_time = time.time()
-                except Exception as e:
+                send_failed = False
+                with self.lock:
+                    sock = self.socket
+                    if sock is not None and self.available is not False:
+                        try:
+                            sock.sendall(chunk)
+                            self.last_sent_time = time.time()
+                        except OSError:
+                            # A user/server barge-in may have requested closure while
+                            # sendall was in progress. That is not a speaker failure.
+                            send_failed = not self._stop_requested.is_set() and self.socket is sock
+                if send_failed:
                     logger.error(
                         "🔇 AUDIO BACKCHANNEL INJECTION UNAVAILABLE. Gemini responses will be shown in the console; microphone listening and camera controls remain active."
                     )
@@ -711,7 +731,7 @@ class GeminiCameraSpeaker:
                 await asyncio.sleep(0.019)  # Paced for 20ms playback
             else:
                 # If buffer empty and was playing, check if we should release socket
-                if self.socket and not self.is_playing and (time.time() - self.last_sent_time > 0.5):
+                if self.socket and self.last_sent_time > 0 and not self.is_playing and (time.time() - self.last_sent_time > 0.5):
                     self.stop_playback("silence")
                 await asyncio.sleep(0.02)
 
@@ -738,6 +758,8 @@ class GeminiSubagent:
         self._is_busy = False
         self._current_target = ""
         self._targets: list[str] = []
+        self._late_targets: set[str] = set()
+        self._search_phase = "idle"
         self._start_direction = "right"
         self._current_direction = "right"
         self._direction_override: Optional[str] = None
@@ -819,39 +841,65 @@ class GeminiSubagent:
             return self._is_busy and not self._stop_event.is_set()
 
     def take_direction_override(self) -> Optional[str]:
+        # Consume the override and wake-up signal atomically; otherwise a stale
+        # Event can make the next movement skip its settle/frame-inspection delay.
         with self._lock:
             direction = self._direction_override
             self._direction_override = None
+            self._direction_event.clear()
             return direction
 
     def start_search(
         self,
         target_description: str,
         on_finish: Optional[Callable[[str, str, bool], None]] = None,
-        start_direction: str = "right"
+        start_direction: Optional[str] = None
     ) -> bool:
         target_description = target_description.strip()
-        start_direction = start_direction.lower().strip()
-        if start_direction not in ("left", "right"):
-            start_direction = "right"
+        explicit_direction = (start_direction or "").lower().strip()
+        if explicit_direction not in ("left", "right"):
+            explicit_direction = ""
+
+        start_new = False
+        stop_for_steering = False
         with self._lock:
             if self._is_busy:
                 if target_description and target_description.casefold() not in {t.casefold() for t in self._targets}:
                     self._targets.append(target_description)
                     self._current_target = ", ".join(self._targets)
+                    if self._search_phase == "span2":
+                        self._late_targets.add(target_description.casefold())
                     logger.info(f"[Subagent] Added target to active search: {target_description}")
-                self._direction_override = start_direction if start_direction != "right" else self._direction_override
-                return True
-            self._is_busy = True
-            self._stop_event.clear()
-            self._direction_event.clear()
-            self._targets = [target_description] if target_description else []
-            self._current_target = target_description
-            self._start_direction = start_direction
-            self._current_direction = start_direction
-            self._direction_override = None
-            self._search_state = "running"
-            self._last_outcome = ""
+                if explicit_direction:
+                    self._direction_override = explicit_direction
+                    self._current_direction = explicit_direction
+                    self._direction_event.set()
+                    stop_for_steering = True
+            else:
+                start_direction = explicit_direction or "right"
+                self._is_busy = True
+                self._stop_event.clear()
+                self._direction_event.clear()
+                self._targets = [target_description] if target_description else []
+                self._late_targets = set()
+                self._search_phase = "initial"
+                self._current_target = target_description
+                self._start_direction = start_direction
+                self._current_direction = start_direction
+                self._direction_override = None
+                self._search_state = "running"
+                self._last_outcome = ""
+                start_new = True
+
+        if stop_for_steering:
+            try:
+                lan_engine.stop_tracked_move(self.cam, send_hardware_stop=True)
+            except Exception as e:
+                logger.warning(f"[Subagent] Could not stop PTZ for merged-search direction change: {e}")
+            logger.info(f"[Subagent] Applied explicit live direction: {explicit_direction.upper()}")
+
+        if not start_new:
+            return True
 
         logger.info(f"Starting autonomous visual search subagent for: '{target_description}' (first direction: {start_direction})")
         self._search_thread = threading.Thread(
@@ -994,9 +1042,9 @@ class GeminiSubagent:
                             if status == "FOUND":
                                 with self._lock:
                                     targets_now = list(self._targets)
-                                if matched_target not in targets_now:
+                                if matched_target.casefold() not in {t.casefold() for t in targets_now}:
                                     matched_target = next((t for t in targets_now if t.casefold() in details.casefold()), targets_now[0] if targets_now else target)
-                                details = f"MATCHED_TARGET={matched_target}. {details}"
+                                details = f"MATCHED_TARGET_JSON={json.dumps(matched_target, ensure_ascii=False)} | {details}"
                             logger.info(f"[Subagent] Step {step_count} ({context_desc}, {model}): status={status}, box={parsed_box} | {details}")
                             if status == "FOUND":
                                 return True, details, parsed_box
@@ -1029,6 +1077,8 @@ class GeminiSubagent:
                 sweep_direction = self._start_direction
 
             # 1. Check initial starting view
+            with self._lock:
+                self._search_phase = "initial"
             initial_snap = capture_camera_snapshot(self.cam)
             if initial_snap:
                 is_hit, details, box = check_frame_for_target(initial_snap, "initial view")
@@ -1043,6 +1093,8 @@ class GeminiSubagent:
 
             # 2. Span Direction 1: Go RIGHT until physical mechanical endstop (view truly stops changing)
             if not found and not quota_exhausted:
+                with self._lock:
+                    self._search_phase = "span1"
                 logger.info(f"[Subagent] Panning {sweep_direction.upper()} first across the room until physical endstop is reached...")
                 prev_snap = initial_snap
                 right_steps = 0
@@ -1097,7 +1149,11 @@ class GeminiSubagent:
 
             # 3. Span Direction 2: Reverse and pan LEFT until physical mechanical endstop on the other side
             if not found and not quota_exhausted:
+                with self._lock:
+                    self._search_phase = "span2"
                 sweep_direction = "left" if sweep_direction == "right" else "right"
+                with self._lock:
+                    self._current_direction = sweep_direction
                 logger.info(f"[Subagent] Reversing direction: panning {sweep_direction.upper()} across entire room span...")
                 prev_snap = capture_camera_snapshot(self.cam)
                 left_steps = 0
@@ -1116,7 +1172,10 @@ class GeminiSubagent:
                     logger.info(f"[Subagent] Moving {sweep_direction} (step {left_steps})...")
                     if not self.should_continue(): break
                     move_camera(self.cam, direction=sweep_direction, duration_ms=1000, speed=8)
-                    if self._stop_event.wait(1.3): break
+                    if self._direction_event.wait(1.3):
+                        self._direction_event.clear()
+                        continue
+                    if self._stop_event.is_set(): break
 
                     curr_snap = capture_camera_snapshot(self.cam)
                     if not curr_snap:
@@ -1151,7 +1210,10 @@ class GeminiSubagent:
             if found and not quota_exhausted and self.should_continue():
                 logger.info("[Subagent] Checking target framing to ensure it is within middle 50% of the frame...")
                 if not found_box and latest_snap:
-                    _, found_details, found_box = check_frame_for_target(latest_snap, "centering box localization")
+                    localized, localization_details, localized_box = check_frame_for_target(latest_snap, "centering box localization")
+                    if localized and localized_box:
+                        found_box = localized_box
+                        found_details = localization_details
 
                 curr_box = found_box
                 for fine_step in range(1, 6):
@@ -1193,7 +1255,8 @@ class GeminiSubagent:
                     if move_dir:
                         logger.info(f"[Subagent] Fine-tune nudge: moving {move_dir} (speed={speed}, dur={duration_ms}ms) to center target...")
                         move_camera(self.cam, direction=move_dir, duration_ms=duration_ms, speed=speed)
-                        time.sleep(1.0)
+                        if self._stop_event.wait(1.0):
+                            break
 
                         nudge_snap = capture_camera_snapshot(self.cam)
                         if not nudge_snap:
@@ -1211,7 +1274,8 @@ class GeminiSubagent:
                             logger.warning(f"[Subagent] Target slipped out of view after {move_dir} nudge. Reversing nudge...")
                             rev_dir = "right" if move_dir == "left" else ("left" if move_dir == "right" else ("down" if move_dir == "up" else "up"))
                             move_camera(self.cam, direction=rev_dir, duration_ms=duration_ms, speed=speed)
-                            time.sleep(1.0)
+                            if self._stop_event.wait(1.0):
+                                break
                             break
 
             # Revert to clean outcome messages
@@ -1222,9 +1286,11 @@ class GeminiSubagent:
                 reverted_msg = f"STOPPED: User stopped the search. Room scan is incomplete. Found: {found_details if found else 'nothing confirmed'}."
                 spoken = "Theek hai, search rok di hai. Poora room scan nahi hua hai."
             elif found:
-                import re
-                match = re.search(r"MATCHED_TARGET=(.*?)\.", found_details)
-                found_target = match.group(1).strip() if match else target
+                marker, separator, _ = found_details.partition(" | ")
+                try:
+                    found_target = json.loads(marker.removeprefix("MATCHED_TARGET_JSON=")) if separator and marker.startswith("MATCHED_TARGET_JSON=") else target
+                except (TypeError, ValueError):
+                    found_target = target
                 with self._lock:
                     remaining = [t for t in self._targets if t.casefold() != found_target.casefold()]
                 if remaining:
@@ -1236,8 +1302,21 @@ class GeminiSubagent:
             else:
                 with self._lock:
                     all_targets = list(self._targets)
-                reverted_msg = f"NOT_FOUND: {all_targets} were not found after scanning the entire physical span."
-                spoken = f"Pure kamre me dono taraf dekhne par bhi {', '.join(all_targets)} nahi mile."
+                with self._lock:
+                    unsearched = [t for t in all_targets if t.casefold() in self._late_targets]
+                    searched = [t for t in all_targets if t.casefold() not in self._late_targets]
+                if unsearched:
+                    reverted_msg = (
+                        f"PARTIAL_NOT_FOUND: {searched} were not found in the completed sweep. "
+                        f"These target(s) were added after the final sweep was already underway and remain unsearched: {unsearched}."
+                    )
+                    spoken = (
+                        f"{', '.join(searched)} नहीं मिले। {', '.join(unsearched)} को खोज में देर से जोड़ा गया था, "
+                        "इसलिए उनकी पूरी जाँच अभी बाकी है।"
+                    )
+                else:
+                    reverted_msg = f"NOT_FOUND: {all_targets} were not found after scanning the entire physical span."
+                    spoken = f"पूरे कमरे में दोनों तरफ देखने पर भी {', '.join(all_targets)} नहीं मिले।"
 
         except Exception as e:
             logger.error(f"[Subagent] Fatal error during search sweep: {e}")
@@ -1246,6 +1325,7 @@ class GeminiSubagent:
         finally:
             with self._lock:
                 self._is_busy = False
+                self._search_phase = "idle"
                 self._search_state = "stopped" if self._stop_event.is_set() else ("found" if found else "completed")
                 self._last_outcome = reverted_msg
             lan_engine.record_agent_working(False, "gemini_subagent")
@@ -1317,12 +1397,12 @@ class GeminiLiveBridge:
                 "properties": {
                     "search_entity_description": {
                         "type": "STRING",
-                        "description": "Object/person to find. If search is active, merge this target into the running search instead of refusing it."
+                        "description": "उपयोगकर्ता द्वारा बताई गई वस्तु या व्यक्ति का पूरा और सटीक विवरण। खोज जारी हो तो लक्ष्य उसी खोज में जोड़ें।"
                     },
                     "start_direction": {
                         "type": "STRING",
                         "enum": ["left", "right"],
-                        "description": "Horizontal direction to start/exhaust first. Honor explicit direction instructions; default right."
+                        "description": "केवल तभी दें जब उपयोगकर्ता ने स्पष्ट रूप से बाएँ या दाएँ से शुरू करने को कहा हो। न बताएँ तो इसे छोड़ दें।"
                     }
                 },
                 "required": ["search_entity_description"]
@@ -1331,26 +1411,26 @@ class GeminiLiveBridge:
 
         stop_search_decl = types.FunctionDeclaration(
             name="stop_search",
-            description="Stop/cancel the active autonomous visual search immediately when the user asks to stop searching. Do not call for progress questions.",
+            description="जब उपयोगकर्ता खोज रोकने को कहे, तभी चल रही स्वायत्त खोज तुरंत रोकें। केवल प्रगति पूछने पर इसका उपयोग न करें।",
             behavior="NON_BLOCKING",
             parameters={"type": "OBJECT", "properties": {}}
         )
 
         search_status_decl = types.FunctionDeclaration(
             name="get_search_status",
-            description="Return authoritative active-search status when asked whether the search is underway, found something, or completed. Never infer completion from repeated status questions.",
+            description="जब उपयोगकर्ता पूछे कि खोज जारी है, कुछ मिला है या पूरी हुई है, तब वास्तविक खोज-स्थिति बताएँ। केवल बार-बार पूछने से खोज पूरी न मानें।",
             behavior="NON_BLOCKING",
             parameters={"type": "OBJECT", "properties": {}}
         )
 
         set_search_direction_decl = types.FunctionDeclaration(
             name="set_search_direction",
-            description="Change the direction of an already-running room search immediately when the user says start from left/right or change direction. This is a live steering command, not a new search.",
+            description="चल रही कमरे की खोज की दिशा तुरंत बदलें, जब उपयोगकर्ता बाएँ या दाएँ मुड़ने अथवा दिशा बदलने को कहे। यह नई खोज नहीं, बल्कि उसी खोज का दिशा-नियंत्रण है।",
             behavior="NON_BLOCKING",
             parameters={
                 "type": "OBJECT",
                 "properties": {
-                    "direction": {"type": "STRING", "enum": ["left", "right"], "description": "Direction to begin sweeping immediately."}
+                    "direction": {"type": "STRING", "enum": ["left", "right"], "description": "तुरंत किस दिशा में खोज जारी रखनी है: left या right।"}
                 },
                 "required": ["direction"]
             }
@@ -1452,7 +1532,7 @@ class GeminiLiveBridge:
 
         if name == "spawn_subagent":
             target = args.get("search_entity_description", "target")
-            direction = args.get("start_direction", "right")
+            direction = args.get("start_direction")
             started = self.subagent.start_search(
                 target_description=target,
                 on_finish=self._on_subagent_finish,
@@ -1462,12 +1542,12 @@ class GeminiLiveBridge:
                 "status": "search_started_or_target_merged",
                 "targets": self.subagent.get_target(),
                 "direction": direction,
-                "message": "Search started or target merged into the active search. Confirmed live state is available from get_search_status."
+                "message": "खोज शुरू की गई है या लक्ष्य चल रही खोज में जोड़ दिया गया है। वास्तविक स्थिति get_search_status से मिलेगी।"
             }
 
         elif name == "stop_search":
             stopped = self.subagent.stop_search()
-            response_dict = {"status": "stop_requested" if stopped else "not_running", "message": "Stop requested; scan is incomplete." if stopped else "No search is running."}
+            response_dict = {"status": "stop_requested" if stopped else "not_running", "message": "खोज रोकने का अनुरोध स्वीकार हुआ; जाँच अधूरी है।" if stopped else "अभी कोई खोज जारी नहीं है।"}
 
         elif name == "get_search_status":
             response_dict = {"status": self.subagent.get_status()}
@@ -1478,7 +1558,7 @@ class GeminiLiveBridge:
             response_dict = {
                 "status": "direction_change_accepted" if changed else "no_active_search",
                 "direction": direction,
-                "message": f"Active search will now sweep {direction}." if changed else "No active search to steer."
+                "message": f"अब खोज {direction} दिशा में आगे बढ़ेगी।" if changed else "अभी कोई खोज जारी नहीं है।"
             }
 
         elif name == "camera_move":
@@ -1549,7 +1629,6 @@ class GeminiLiveBridge:
                         output_transcription = content.output_transcription
                         if (
                             self.speaker
-                            and self.speaker.available is False
                             and output_transcription
                             and output_transcription.text
                         ):
