@@ -636,10 +636,19 @@ class GeminiCameraSpeaker:
             logger.info(f"Connected to camera speaker TCP {self.PORT} on {self.camera_ip}")
             return True
         except Exception as e:
+            if self._stop_requested.is_set():
+                # A concurrent barge-in may cancel a reconnect attempt. Keep the
+                # channel retryable; a later audio enqueue clears this stop flag.
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+                return False
             logger.debug(f"Camera speaker TCP {self.PORT} is unavailable: {e}")
-            self.socket = None
-            self.is_playing = False
-            self.available = False
+            with self.lock:
+                self.socket = None
+                self.is_playing = False
+                self.available = False
             return False
 
     def stop_playback(self, reason: str = "barge_in"):
