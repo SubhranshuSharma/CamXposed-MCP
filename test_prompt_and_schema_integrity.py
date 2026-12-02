@@ -602,6 +602,18 @@ class GeminiConcurrencyRegressionTests(unittest.TestCase):
         self.assertFalse(agent._direction_event.is_set())
         self.assertIsNone(agent._direction_override)
 
+    def test_direction_change_stops_old_move_before_waking_worker(self):
+        from gemini import GeminiSubagent
+        import inspect
+
+        request_source = inspect.getsource(GeminiSubagent.request_direction)
+        worker_source = inspect.getsource(GeminiSubagent._search_worker)
+        self.assertLess(
+            request_source.index("stop_tracked_move"),
+            request_source.index("self._direction_event.set()"),
+        )
+        self.assertIn("Could not stop superseded PTZ move", worker_source)
+
     def test_explicit_right_is_distinguishable_from_omitted_direction(self):
         from gemini import GeminiSubagent
         import inspect
