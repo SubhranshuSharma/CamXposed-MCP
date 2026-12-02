@@ -693,6 +693,10 @@ class GeminiCameraSpeaker:
                     loop = asyncio.get_running_loop()
                     connected = await loop.run_in_executor(None, self._ensure_socket)
                     if not connected:
+                        logger.warning(
+                            f"Camera speaker channel became unavailable (TCP {self.PORT}). "
+                            "Disabling voice output; microphone input and camera controls will continue."
+                        )
                         await asyncio.sleep(0.05)
                         continue
 
