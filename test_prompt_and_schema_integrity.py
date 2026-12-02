@@ -581,6 +581,81 @@ class TestPromptAndSchemaIntegrity(unittest.TestCase):
         self.assertIn("assumedUnchanged=True", res_blank.summary())
 
 
+class GeminiConcurrencyRegressionTests(unittest.TestCase):
+    """Regression guards for the Gemini speaker and live visual-search races."""
+
+    def test_direction_override_is_consumed_only_after_motor_stop_signal(self):
+        from gemini import GeminiSubagent
+        import threading
+
+        agent = GeminiSubagent.__new__(GeminiSubagent)
+        agent._lock = threading.Lock()
+        agent._direction_event = threading.Event()
+        agent._direction_override = "right"
+
+        # An override must remain pending until the request path has stopped
+        # the currently tracked PTZ movement and signals the worker.
+        self.assertIsNone(agent.take_direction_override())
+        self.assertEqual(agent._direction_override, "right")
+        agent._direction_event.set()
+        self.assertEqual(agent.take_direction_override(), "right")
+        self.assertFalse(agent._direction_event.is_set())
+        self.assertIsNone(agent._direction_override)
+
+    def test_explicit_right_is_distinguishable_from_omitted_direction(self):
+        from gemini import GeminiSubagent
+        import inspect
+
+        source = inspect.getsource(GeminiSubagent.start_search)
+        self.assertIn("start_direction: Optional[str] = None", source)
+        self.assertIn('explicit_direction = (start_direction or "").lower().strip()', source)
+        self.assertIn('self._direction_override = explicit_direction', source)
+        self.assertIn('start_direction = explicit_direction or "right"', source)
+
+    def test_late_span_two_targets_are_reported_as_unsearched(self):
+        from gemini import GeminiSubagent
+        import inspect
+
+        source = inspect.getsource(GeminiSubagent)
+        self.assertIn('self._search_phase == "span2" and self._span2_steps > 0', source)
+        self.assertIn("PARTIAL_NOT_FOUND", source)
+        self.assertIn("remain unsearched", source)
+
+    def test_speaker_barge_in_sets_stop_intent_and_clears_queued_audio(self):
+        from gemini import GeminiCameraSpeaker
+        import threading
+
+        speaker = GeminiCameraSpeaker.__new__(GeminiCameraSpeaker)
+        speaker.lock = threading.Lock()
+        speaker.queue = bytearray(b"\\x00" * 320)
+        speaker.socket = None
+        speaker.is_playing = True
+        speaker._stop_requested = threading.Event()
+
+        speaker.stop_playback("test_barge_in")
+
+        self.assertTrue(speaker._stop_requested.is_set())
+        self.assertFalse(speaker.is_playing)
+        self.assertEqual(len(speaker.queue), 0)
+
+    def test_output_transcription_is_buffered_before_speaker_failure(self):
+        from gemini import GeminiLiveBridge
+        import inspect
+
+        source = inspect.getsource(GeminiLiveBridge._receive_loop)
+        self.assertIn("fallback_text_buffer.append(output_transcription.text)", source)
+        self.assertIn("if self.speaker and self.speaker.available is False:", source)
+
+    def test_centering_wait_is_interruptible(self):
+        from gemini import GeminiSubagent
+        import inspect
+
+        source = inspect.getsource(GeminiSubagent._search_worker)
+        self.assertIn("if self._stop_event.wait(1.0):", source)
+        self.assertIn('MATCHED_TARGET_JSON=', source)
+        self.assertIn('json.loads(marker.removeprefix("MATCHED_TARGET_JSON="))', source)
+
+
 if __name__ == "__main__":
     unittest.main()
 
