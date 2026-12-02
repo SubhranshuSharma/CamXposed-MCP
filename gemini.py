@@ -600,10 +600,9 @@ class GeminiCameraSpeaker:
             self.available = True
             return True
         self.available = False
-        logger.warning(
-            f"Camera speaker channel unavailable (TCP {self.PORT}). "
-            "Voice responses will remain silent, but microphone input and camera controls "
-            "will continue to work."
+        logger.error(
+            f"🔇 CAMERA SPEAKER UNAVAILABLE — TCP PORT {self.PORT} IS NOT OPEN. "
+            "Switching to text-only console output. Microphone listening and camera controls remain active."
         )
         return False
 
@@ -693,9 +692,9 @@ class GeminiCameraSpeaker:
                     loop = asyncio.get_running_loop()
                     connected = await loop.run_in_executor(None, self._ensure_socket)
                     if not connected:
-                        logger.warning(
-                            f"Camera speaker channel became unavailable (TCP {self.PORT}). "
-                            "Disabling voice output; microphone input and camera controls will continue."
+                        logger.error(
+                            f"🔇 CAMERA SPEAKER LOST — TCP PORT {self.PORT}. "
+                            "Switching to text-only console output. Microphone listening and camera controls remain active."
                         )
                         await asyncio.sleep(0.05)
                         continue
@@ -1529,6 +1528,7 @@ class GeminiLiveBridge:
     async def _receive_loop(self):
         """Receives audio chunks, transcripts, tool calls, and interruption events from Gemini Live."""
         logger.info("Starting receive loop from Gemini Live...")
+        fallback_text_buffer: list[str] = []
         while self.running and self.is_session_active:
             try:
                 async for response in self.session.receive():
@@ -1542,6 +1542,29 @@ class GeminiLiveBridge:
                             logger.info("[Server Event] Interruption detected -> cutting speaker audio.")
                             if self.speaker:
                                 self.speaker.stop_playback("server_interrupted")
+                            if fallback_text_buffer and self.speaker and self.speaker.available is False:
+                                print("\n\033[1;31m[Gemini — text fallback]\033[0m " + "".join(fallback_text_buffer), flush=True)
+                            fallback_text_buffer.clear()
+
+                        # When camera talkback is unavailable, show Gemini's spoken
+                        # response as text in the terminal instead of silently dropping it.
+                        output_transcription = content.output_transcription
+                        if (
+                            self.speaker
+                            and self.speaker.available is False
+                            and output_transcription
+                            and output_transcription.text
+                        ):
+                            fallback_text_buffer.append(output_transcription.text)
+
+                        if content.turn_complete and fallback_text_buffer:
+                            if self.speaker and self.speaker.available is False:
+                                print(
+                                    "\n\033[1;31m[Gemini — text fallback]\033[0m "
+                                    + "".join(fallback_text_buffer),
+                                    flush=True,
+                                )
+                            fallback_text_buffer.clear()
 
                         # 2. Audio chunks from model turn
                         if content.model_turn:
@@ -1597,6 +1620,7 @@ class GeminiLiveBridge:
                 parts=[types.Part(text=LIVE_SYSTEM_INSTRUCTION)]
             ),
             tools=tools,
+            output_audio_transcription=types.AudioTranscriptionConfig(),
             speech_config=types.SpeechConfig(
                 voice_config=types.VoiceConfig(
                     prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=self.voice_name)
