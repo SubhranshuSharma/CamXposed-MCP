@@ -718,13 +718,18 @@ class GeminiCameraSpeaker:
                 send_failed = False
                 with self.lock:
                     sock = self.socket
-                    if sock is not None and self.available is not False:
-                        try:
-                            sock.sendall(chunk)
-                            self.last_sent_time = time.time()
-                        except Exception:
-                            # A user/server barge-in may have requested closure while
-                            # sendall was in progress. That is not a speaker failure.
+                if sock is not None and self.available is not False:
+                    try:
+                        # Do not hold the lifecycle lock across network I/O: a barge-in
+                        # must be able to shutdown/close this socket immediately.
+                        sock.sendall(chunk)
+                        with self.lock:
+                            if self.socket is sock:
+                                self.last_sent_time = time.time()
+                    except Exception:
+                        with self.lock:
+                            # A user/server barge-in or socket replacement is an
+                            # intentional cancellation, not a permanent speaker fault.
                             send_failed = not self._stop_requested.is_set() and self.socket is sock
                 if send_failed:
                     logger.error(
@@ -809,8 +814,26 @@ class GeminiSubagent:
     def get_status(self) -> str:
         with self._lock:
             if self._is_busy:
-                return f"RUNNING: searching for {', '.join(self._targets)}; current direction={self._current_direction}. Not completed."
-            return self._last_outcome or "IDLE: no search is running."
+                return (
+                    f"खोज जारी है। लक्ष्य: {', '.join(self._targets)}; "
+                    f"वर्तमान दिशा: {self._current_direction}। खोज अभी पूरी नहीं हुई है।"
+                )
+            outcome = self._last_outcome
+            if not outcome:
+                return "अभी कोई खोज जारी नहीं है।"
+            if outcome.startswith("FOUND:") or outcome.startswith("FOUND_ONE:"):
+                return f"खोज का परिणाम: {outcome}"
+            if outcome.startswith("NOT_FOUND:"):
+                return f"खोज पूरी हुई: {outcome}"
+            if outcome.startswith("PARTIAL_NOT_FOUND:"):
+                return f"खोज आंशिक रूप से पूरी हुई: {outcome}"
+            if outcome.startswith("STOPPED:"):
+                return f"खोज रोक दी गई: {outcome}"
+            if outcome.startswith("QUOTA_EXHAUSTED:"):
+                return "खोज पूरी नहीं हो सकी क्योंकि Gemini API की सीमा समाप्त हो गई।"
+            if outcome.startswith("ERROR:"):
+                return f"खोज के दौरान समस्या आई: {outcome}"
+            return outcome
 
     def request_direction(self, direction: str) -> bool:
         direction = direction.lower().strip()
@@ -1302,10 +1325,10 @@ class GeminiSubagent:
             # Revert to clean outcome messages
             if quota_exhausted:
                 reverted_msg = "QUOTA_EXHAUSTED: All Gemini API keys have exceeded quota limits."
-                spoken = "API quota limit samapt ho gaya hai. Kripya billing plan check karein ya nayi key jodein."
+                spoken = "सभी Gemini API कुंजियों की सीमा समाप्त हो गई है। कृपया बिलिंग योजना जाँचें या नई कुंजी जोड़ें।"
             elif self._stop_event.is_set():
                 reverted_msg = f"STOPPED: User stopped the search. Room scan is incomplete. Found: {found_details if found else 'nothing confirmed'}."
-                spoken = "Theek hai, search rok di hai. Poora room scan nahi hua hai."
+                spoken = "ठीक है, मैंने खोज रोक दी है। पूरे कमरे की जाँच पूरी नहीं हुई है।"
             elif found:
                 marker, separator, _ = found_details.partition(" | ")
                 try:
@@ -1316,10 +1339,10 @@ class GeminiSubagent:
                     remaining = [t for t in self._targets if t.casefold() != found_target.casefold()]
                 if remaining:
                     reverted_msg = f"FOUND_ONE: '{found_target}' found. Other queued target(s) remain unsearched: {remaining}. Ask user whether to continue."
-                    spoken = f"{found_target} mil gaya! Kya baaki {', '.join(remaining)} bhi dhoondhun?"
+                    spoken = f"{found_target} मिल गया! क्या मैं बाकी {', '.join(remaining)} को भी खोजूँ?"
                 else:
                     reverted_msg = f"FOUND: '{found_target}' was found and framed in the center of view. Details: {found_details}"
-                    spoken = f"{found_target} mil gaya! Camera ko target par center kar diya hai."
+                    spoken = f"{found_target} मिल गया! कैमरे को उस पर केंद्रित कर दिया है।"
             else:
                 with self._lock:
                     all_targets = list(self._targets)
@@ -1344,7 +1367,7 @@ class GeminiSubagent:
         except Exception as e:
             logger.error(f"[Subagent] Fatal error during search sweep: {e}")
             reverted_msg = f"ERROR: Search encountered an issue: {e}"
-            spoken = f"Khuj me samasya aayi: {e}"
+            spoken = f"खोज के दौरान समस्या आई: {e}"
         finally:
             with self._lock:
                 self._is_busy = False
