@@ -207,3 +207,13 @@ Optional settings:
 - CAMXPOSED_RTSP_URL (override the camera RTSP URL)
 
 Claude's Voice Mode endpoint is private and undocumented. Authentication and Cloudflare checks can change; a Firefox cookie import may be refused if the browser session or Cloudflare clearance is stale. Refresh the Claude login in Firefox and retry. This browser bridge currently targets Linux; Playwright Chromium is not supported by the Termux launcher. The voice socket protocol is reverse-engineered and may change without notice.
+
+
+### Reverse-engineering references
+
+The Claude transport is based on community protocol research and implementations:
+
+- LILO protocol notes: https://github.com/swappcloud/lilo/blob/05b5ddb3755c322e07abf89688270d7296b66169/docs/claude-voice-protocol.md
+- lm-assist browser relay: https://github.com/langmartai/lm-assist/blob/d792c1fa84b1eea8928c02bdf5ecff96a5387a2b/core/src/voice/claude-voice-relay.ts
+- lm-assist browser voice engine: https://github.com/langmartai/lm-assist/blob/d792c1fa84b1eea8928c02bdf5ecff96a5387a2b/web/public/voice/claude-voice-engine.js
+- JFC Rust WebSocket implementation: https://github.com/Miasin-Labs/jfc/blob/39c6c99867a01441567a134eb55fdbce137e4c0d/crates/jfc-voice/src/conversation_ws.rs
