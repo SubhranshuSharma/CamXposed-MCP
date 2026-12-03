@@ -26,7 +26,7 @@
   async function start(c){
     state.stopped=false;report({type:"status",message:"Creating Claude voice conversation…"});
     const id=await createConversation(c);await prime(c,id);
-    const q=new URLSearchParams({input_encoding:"linear16",input_sample_rate:"16000",input_channels:"1",output_format:"pcm_16000",language:c.language||"en",timezone:c.timezone||Intl.DateTimeFormat().resolvedOptions().timeZone,tts_speed:"1.00",server_interrupt_enabled:"true",client_aec:"true",client_platform:"web_claude_ai",entry_source:"voice_button",connect_reason:"initial",voice:c.voice||"buttery",model:c.model||"claude-haiku-4-5-20251001",thinking_mode:"off",thinking_explicit:"true"});
+    const q=new URLSearchParams({input_encoding:"linear16",input_sample_rate:"16000",input_channels:"1",output_format:"pcm_16000",language:c.language||"en",timezone:c.timezone||Intl.DateTimeFormat().resolvedOptions().timeZone,tts_speed:"1.00",server_interrupt_enabled:"true",client_aec:"false",client_platform:"web_claude_ai",entry_source:"voice_button",connect_reason:"initial",voice:c.voice||"buttery",model:c.model||"claude-haiku-4-5-20251001",thinking_mode:"off",thinking_explicit:"true"});
     const url="wss://claude.ai/api/ws/voice/organizations/"+encodeURIComponent(c.org)+"/chat_conversations/"+encodeURIComponent(id)+"?"+q.toString();
     const ws=new WebSocket(url);ws.binaryType="arraybuffer";state.ws=ws;
     await new Promise((resolve,reject)=>{
@@ -39,7 +39,6 @@
         let m;try{m=JSON.parse(e.data);}catch(_){return;}
         if(m.type==="clock_sync_pong")return;
         if(m.type==="session_server_initialized"&&!initialized){initialized=true;clearTimeout(timeout);resolve({conversationId:id});report({type:"ready",conversationId:id});}
-        if(m.type==="server_interrupt")report({type:"interrupt"});
         report({type:"ws",message:m});
       };
       ws.onerror=()=>{if(!initialized){clearTimeout(timeout);reject(new Error("Claude Voice WebSocket failed; Cloudflare may have rejected the browser session"));}};
