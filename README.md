@@ -91,7 +91,7 @@ This branch adds full-duplex realtime voice communication and autonomous backgro
    - Autonomous visual subagent sweeps the room via ONVIF PTZ with canary protection and spatial confirmation.
 
 3. **Unified Multi-Mode & Multi-Provider Launcher (`run.py`)**:
-   - Providers: `--provider gemini` (Google Gemini Live & Chat) or `--provider chatgpt` (ChatGPT Web Voice). Default: `auto` (uses Gemini if `GEMINI_API_KEY` is available).
+   - Providers: `--provider gemini` (Google Gemini Live & Chat), `--provider chatgpt` (ChatGPT Web Voice), or `--provider claude` (Claude.ai native Voice Mode). Default: `auto` (uses Gemini if `GEMINI_API_KEY` is available).
    - Modes: `--mode both` (default: MCP server + Live Voice Bridge), `--mode mcp`, `--mode live`.
 
 ### Quick Start (Linux & Android Termux)
