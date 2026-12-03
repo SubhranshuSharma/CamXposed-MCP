@@ -172,3 +172,38 @@ python3 run_chatgpt_mcp.py
 ## Security
 
 The ngrok URL provides connectivity, not authentication. Share it only with trusted MCP clients. Never commit private tokens, passwords, or session databases.
+
+
+## Claude Native Voice Mode (Feature Branch)
+
+The feature branch includes a separate Claude.ai native Voice Mode bridge:
+
+- claude.py reads the signed-in Claude session cookies from a local Firefox profile, imports them into an isolated Playwright Chromium context, and opens the private bidirectional Voice Mode WebSocket from a real claude.ai page. Cookie values are never printed or written to the repository.
+- claude_voice_engine.js handles the browser-origin WebSocket, PCM16 microphone uplink, PCM16 assistant downlink, keep-alive, clock sync, transcripts, and server-side interruption.
+- Camera audio flows directly from the camera RTSP microphone to Claude and from Claude's voice output to the camera's Anyka TCP speaker on port 28772.
+- ChatGPT (live_voice_bridge.py) and Gemini (gemini.py) remain separate providers.
+
+### Setup
+
+1. Sign in to https://claude.ai in Firefox on the machine running CamXposed.
+2. Install dependencies and the Playwright Chromium browser. The launcher installs Chromium on first Claude run; it can also be installed manually:
+   \`\`\`bash
+   python -m pip install -r requirements.txt
+   python -m playwright install chromium
+   \`\`\`
+3. Add the CamXposed MCP endpoint printed by run.py as a connector in Claude's settings. Claude can only use camera tools if that MCP connector is available in the Claude conversation.
+4. Start the bridge and MCP server:
+   \`\`\`bash
+   python run.py --provider claude --mode both
+   \`\`\`
+
+If multiple Firefox profiles contain Claude sessions, the bridge prompts for one. Override profile discovery with --claude-firefox-profile /path/to/profile or CAMXPOSED_CLAUDE_FIREFOX_PROFILE.
+
+Optional settings:
+- CLAUDE_VOICE_MODEL (default claude-haiku-4-5-20251001)
+- CLAUDE_VOICE (default buttery)
+- CLAUDE_LANGUAGE (default en)
+- CAMXPOSED_CLAUDE_MIC_GAIN (default 1.8)
+- CAMXPOSED_RTSP_URL (override the camera RTSP URL)
+
+Claude's Voice Mode endpoint is private and undocumented. Authentication and Cloudflare checks can change; a Firefox cookie import may be refused if the browser session or Cloudflare clearance is stale. Refresh the Claude login in Firefox and retry. This browser bridge currently targets Linux; Playwright Chromium is not supported by the Termux launcher. The voice socket protocol is reverse-engineered and may change without notice.
