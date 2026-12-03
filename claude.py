@@ -175,15 +175,16 @@ class CameraSpeaker:
 class ClaudeVoiceBridge:
     def __init__(self,ip,profile,voice,model,language):
         self.ip,self.profile,self.voice,self.model,self.language=ip,profile,voice,model,language
-        self.mic=None;self.speaker=CameraSpeaker(ip);self.page=None;self.running=True
+        self.mic=None;self.speaker=CameraSpeaker(ip);self.page=None;self.running=True;self.socket_closed=None
     async def _event(self,payload):
         kind=payload.get("type")
         if kind=="audio":
             try:self.speaker.enqueue(base64.b64decode(payload.get("data","")))
             except Exception:LOG.debug("Invalid audio packet")
-        elif kind=="interrupt":self.speaker.interrupt("Claude server_interrupt")
         elif kind=="ready":LOG.info("Claude native Voice Mode connected.")
-        elif kind=="closed":LOG.warning("Claude WebSocket closed: code=%s reason=%s",payload.get("code"),payload.get("reason",""))
+        elif kind=="closed":
+            LOG.warning("Claude WebSocket closed: code=%s reason=%s",payload.get("code"),payload.get("reason",""))
+            if self.socket_closed:self.socket_closed.set()
         elif kind=="error":raise RuntimeError(payload.get("message","Claude voice startup failed"))
         elif kind=="ws":
             msg=payload.get("message") or {}; typ=msg.get("type")
@@ -205,6 +206,7 @@ class ClaudeVoiceBridge:
         if audioop is None:raise RuntimeError("Python audioop support missing; install audioop-lts on Python 3.13+.")
         if not ENGINE_PATH.is_file():raise RuntimeError(f"Missing {ENGINE_PATH}")
         cookies,values=read_firefox_claude_cookies(self.profile);org=values.get("lastActiveOrg","")
+        self.socket_closed=asyncio.Event()
         async with async_playwright() as p:
             try:browser=await p.chromium.launch(headless=True)
             except Exception as e:raise RuntimeError("Playwright Chromium missing. Run: python -m playwright install chromium") from e
@@ -224,7 +226,7 @@ class ClaudeVoiceBridge:
                     org=orgrow.get("uuid","") if orgrow else ""
                 if not org:raise RuntimeError("Could not determine Claude organization UUID.")
                 LOG.info("Claude account authenticated; organization selected.")
-                await page.add_script_tag(path=str(ENGINE_PATH))
+                await page.evaluate(ENGINE_PATH.read_text(encoding="utf-8"))
                 cfg={"org":org,"voice":self.voice,"model":self.model,"language":self.language,
                      "timezone":os.getenv("TZ","Asia/Kolkata"),"instructions":self._instructions()}
                 started=await page.evaluate("""async cfg=>{if(!window.__camxposedClaudeVoice)throw new Error('voice engine missing');return await window.__camxposedClaudeVoice.start(cfg)}""",cfg)
@@ -232,6 +234,8 @@ class ClaudeVoiceBridge:
                 self.mic=CameraMic(camera_rtsp_url(self.ip))
                 LOG.info("Camera RTSP mic -> Claude Voice -> camera speaker. Ctrl+C to stop.")
                 while self.running:
+                    if self.socket_closed.is_set():
+                        raise RuntimeError("Claude Voice WebSocket closed; restart the bridge after checking the Claude session and logs.")
                     chunk=await asyncio.to_thread(self.mic.read,.1)
                     if chunk:
                         b64=base64.b64encode(chunk).decode("ascii")
