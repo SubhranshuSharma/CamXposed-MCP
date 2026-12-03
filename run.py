@@ -44,6 +44,7 @@ REQUIRED_LIVE = {
     "aioice": "aioice",
     "onnxruntime": "onnxruntime",
     "google.genai": "google-genai",
+    "playwright": "playwright",
 }
 
 
@@ -897,6 +898,20 @@ class LiveActionStreamer:
             self._thread = None
 
 
+def ensure_claude_browser() -> None:
+    """Install Playwright Chromium once; Claude's voice socket must originate in a browser."""
+    cache = Path(os.getenv("PLAYWRIGHT_BROWSERS_PATH", str(Path.home() / ".cache" / "ms-playwright")))
+    if any(cache.glob("chromium-*")):
+        return
+    if is_termux():
+        raise RuntimeError(
+            "Claude native Voice Mode needs Playwright Chromium, unavailable in this Termux launcher. "
+            "Run the Claude bridge on a Linux host that can reach the camera LAN."
+        )
+    say("Installing Playwright Chromium for Claude's browser-origin voice socket...")
+    run_checked([sys.executable, "-m", "playwright", "install", "chromium"])
+
+
 def main() -> int:
     import argparse
     parser = argparse.ArgumentParser(description="CamXposed MCP Launcher with ChatGPT Live Voice Bridge")
@@ -911,8 +926,12 @@ def main() -> int:
                         help="ChatGPT account email to use (prompts user to select from discovered Firefox accounts if omitted)")
     parser.add_argument("--voice", default=os.getenv("CAMXPOSED_VOICE", "cove"),
                         help="Voice name: cove/breeze/ember for ChatGPT, or Puck/Charon/Aoede for Gemini (default: cove)")
-    parser.add_argument("--provider", choices=["auto", "gemini", "chatgpt"], default=os.getenv("CAMXPOSED_PROVIDER", "auto"),
-                        help="Voice bridge provider: 'gemini' (Google Gemini Live & Chat APIs) or 'chatgpt' (ChatGPT Web Voice). Default: 'auto' (prefers gemini if GEMINI_API_KEY is available)")
+    parser.add_argument("--provider", choices=["auto", "gemini", "chatgpt", "claude"], default=os.getenv("CAMXPOSED_PROVIDER", "auto"),
+                        help="Voice bridge provider: gemini, chatgpt, or claude (Claude.ai native Voice Mode).")
+    parser.add_argument("--claude-firefox-profile", default=os.getenv("CAMXPOSED_CLAUDE_FIREFOX_PROFILE"),
+                        help="Firefox profile containing the signed-in claude.ai cookies.")
+    parser.add_argument("--claude-model", default=os.getenv("CLAUDE_VOICE_MODEL", "claude-haiku-4-5-20251001"))
+    parser.add_argument("--claude-language", default=os.getenv("CLAUDE_LANGUAGE", "en"))
     parser.add_argument("--motion-cooldown", type=float, default=float(os.getenv("CAMXPOSED_MOTION_COOLDOWN_S", "4.0")),
                         help="Cooldown in seconds after camera movement to suppress false-positive motion alarms (default: 4.0)")
     default_verbose = os.getenv("CAMXPOSED_VERBOSE", "1").strip().lower() not in ("0", "false", "no", "off")
@@ -998,6 +1017,7 @@ def main() -> int:
     gateway_proc = None
     gateway_log = None
     bridge_proc = None
+    bridge_log_path = None
     tunnel_proc = None
     server_proc = None
     bridge_log = None
@@ -1026,7 +1046,7 @@ def main() -> int:
                 bridge_proc = subprocess.Popen(bridge_cmd, cwd=ROOT, env=env, stdout=bridge_log, stderr=subprocess.STDOUT,
                                                start_new_session=True, preexec_fn=child_parent_death_signal())
                 say(f"✓ Gemini Live Voice Bridge running (logs: {bridge_log_path})")
-            else:
+            elif provider == "chatgpt":
                 gateway_proc, gateway_log = start_voice_gateway()
                 say("\n--- Starting ChatGPT Live Voice Bridge ---")
                 say(f"Target Camera IP: {target_camera_ip}")
@@ -1034,25 +1054,38 @@ def main() -> int:
                 if target_account_email:
                     say(f"ChatGPT Account:  {target_account_email}")
                 say("Direct connection: Camera RTSP Mic -> ChatGPT WebRTC -> Camera TCP 28772 Speaker")
-                
                 bridge_log_path = LOG_DIR / "bridge.log"
                 bridge_log = open(bridge_log_path, "a", encoding="utf-8")
-                bridge_cmd = [
-                    sys.executable, str(ROOT / "live_voice_bridge.py"),
-                    "--camera-ip", target_camera_ip,
-                    "--voice", args.voice,
-                ]
+                bridge_cmd = [sys.executable, str(ROOT / "live_voice_bridge.py"),
+                              "--camera-ip", target_camera_ip, "--voice", args.voice]
                 if target_token:
                     bridge_cmd.extend(["--token", target_token])
                 if target_account_email:
                     bridge_cmd.extend(["--account-email", target_account_email])
                 if args.motion_cooldown is not None:
                     bridge_cmd.extend(["--motion-cooldown", str(args.motion_cooldown)])
-
                 env = python_env()
                 bridge_proc = subprocess.Popen(bridge_cmd, cwd=ROOT, env=env, stdout=bridge_log, stderr=subprocess.STDOUT,
                                                start_new_session=True, preexec_fn=child_parent_death_signal())
                 say(f"✓ Live Voice Bridge process running (logs: {bridge_log_path})")
+            else:
+                ensure_claude_browser()
+                claude_voice = args.voice if args.voice and args.voice != "cove" else os.getenv("CLAUDE_VOICE", "buttery")
+                say("\n--- Starting Claude Native Voice Mode Bridge ---")
+                say(f"Target Camera IP: {target_camera_ip}")
+                say(f"Claude model:     {args.claude_model}")
+                say(f"Claude voice:     {claude_voice}")
+                say("Direct connection: Camera RTSP Mic -> Claude Voice Mode -> Camera TCP 28772 Speaker")
+                bridge_log_path = LOG_DIR / "claude_bridge.log"
+                bridge_log = open(bridge_log_path, "a", encoding="utf-8")
+                bridge_cmd = [sys.executable, str(ROOT / "claude.py"), "--camera-ip", target_camera_ip,
+                              "--voice", claude_voice, "--model", args.claude_model, "--language", args.claude_language]
+                if args.claude_firefox_profile:
+                    bridge_cmd.extend(["--firefox-profile", args.claude_firefox_profile])
+                env = python_env()
+                bridge_proc = subprocess.Popen(bridge_cmd, cwd=ROOT, env=env, stdout=bridge_log, stderr=subprocess.STDOUT,
+                                               start_new_session=True, preexec_fn=child_parent_death_signal())
+                say(f"✓ Claude Native Voice bridge running (logs: {bridge_log_path})")
 
         # 2. Start MCP server and tunnel if mode is 'mcp' or 'both'
         if mode in ("mcp", "both"):
@@ -1106,8 +1139,8 @@ def main() -> int:
             monitored_logs = []
             if SERVER_LOG.is_file() or server_proc:
                 monitored_logs.append(SERVER_LOG)
-            if (LOG_DIR / "bridge.log").is_file() or bridge_proc:
-                monitored_logs.append(LOG_DIR / "bridge.log")
+            if bridge_log_path and (bridge_log_path.is_file() or bridge_proc):
+                monitored_logs.append(bridge_log_path)
             if monitored_logs:
                 streamer = LiveActionStreamer(monitored_logs)
                 streamer.start()
@@ -1118,7 +1151,7 @@ def main() -> int:
             if tunnel_proc and tunnel_proc.poll() is not None:
                 raise RuntimeError(f"ngrok tunnel exited; inspect {TUNNEL_LOG}")
             if bridge_proc and bridge_proc.poll() is not None:
-                raise RuntimeError(f"Live voice bridge exited; inspect {LOG_DIR / 'bridge.log'}")
+                raise RuntimeError(f"Live voice bridge exited; inspect {bridge_log_path or (LOG_DIR / 'bridge.log')}")
             if gateway_proc and gateway_proc.poll() is not None:
                 raise RuntimeError(f"Voice gateway exited; inspect {LOG_DIR / 'gateway.log'}")
             time.sleep(1)
