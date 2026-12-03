@@ -914,7 +914,7 @@ def ensure_claude_browser() -> None:
 
 def main() -> int:
     import argparse
-    parser = argparse.ArgumentParser(description="CamXposed MCP Launcher with ChatGPT Live Voice Bridge")
+    parser = argparse.ArgumentParser(description="CamXposed MCP Launcher with multi-provider native live voice bridges")
     parser.add_argument("--mode", choices=["mcp", "live", "both"], default=os.getenv("CAMXPOSED_MODE", "both"),
                         help="Operating mode: 'mcp' (standard MCP server only), 'live' (direct ChatGPT Live voice bridge only), or 'both' (default: full live voice experience with camera MCP tools).")
     parser.add_argument("--change-token", action="store_true", help="Prompt to change saved ngrok authtoken")
@@ -925,7 +925,7 @@ def main() -> int:
     parser.add_argument("--account-email", default=os.getenv("CAMXPOSED_ACCOUNT_EMAIL"),
                         help="ChatGPT account email to use (prompts user to select from discovered Firefox accounts if omitted)")
     parser.add_argument("--voice", default=os.getenv("CAMXPOSED_VOICE", "cove"),
-                        help="Voice name: cove/breeze/ember for ChatGPT, or Puck/Charon/Aoede for Gemini (default: cove)")
+                        help="Voice name for selected provider; Claude defaults to buttery, Gemini to Charon, ChatGPT to cove.")
     parser.add_argument("--provider", choices=["auto", "gemini", "chatgpt", "claude"], default=os.getenv("CAMXPOSED_PROVIDER", "auto"),
                         help="Voice bridge provider: gemini, chatgpt, or claude (Claude.ai native Voice Mode).")
     parser.add_argument("--claude-firefox-profile", default=os.getenv("CAMXPOSED_CLAUDE_FIREFOX_PROFILE"),
