@@ -616,19 +616,6 @@ class ClaudeVoiceBridge:
         self._turn_audio_bytes: int = 0
         self._logged_turn_audio: bool = False
 
-    @staticmethod
-    def _instructions() -> str:
-        return (
-            "You are the live voice assistant connected to the user's physical CamXposed IP camera.\n"
-            "Speak naturally. Use the user's connected CamXposed MCP tools for camera actions.\n"
-            "When asked to find any object or person in the room, use spawn_subagent; never search manually with camera_observe or camera_move.\n"
-            "For a simple directional movement request use camera_move at speed 8 for about 800 ms.\n"
-            "Use camera_observe only to describe what is directly in front of the lens when asked what the camera sees.\n"
-            "Use camera_speak only when explicitly asked to speak or announce through the camera speaker.\n"
-            "Never claim an action succeeded unless the camera tool confirms it. If CamXposed tools are unavailable in this Claude conversation, say so clearly.\n"
-            "Keep ordinary conversation in your own voice. The user may interrupt; stop speaking immediately when interrupted."
-        )
-
     async def _send_interrupt(self):
         ws = self._ws
         if ws is None:
@@ -743,49 +730,6 @@ class ClaudeVoiceBridge:
             matched_servers,
         )
 
-    async def _prime_conversation(
-        self,
-        http: AsyncSession,
-        org: str,
-        conv_id: str,
-        timezone: str,
-    ) -> None:
-        instructions = self._instructions()
-        if not instructions:
-            return
-        url = f"https://claude.ai/api/organizations/{quote(org, safe='')}/chat_conversations/{quote(conv_id, safe='')}/completion"
-        payload = {
-            "prompt": instructions,
-            "parent_message_uuid": "00000000-0000-4000-8000-000000000000",
-            "timezone": timezone,
-            "locale": "en-US",
-            "attachments": [],
-            "files": [],
-            "sync_sources": [],
-            "rendering_mode": "messages",
-        }
-        try:
-            resp = await http.post(
-                url,
-                json=payload,
-                headers={"accept": "text/event-stream"},
-                stream=True,
-                timeout=45,
-            )
-            if resp.status_code >= 400:
-                LOG.warning("Claude instruction prime returned HTTP %d; continuing anyway.", resp.status_code)
-                await resp.aclose()
-                return
-            try:
-                async for chunk in resp.aiter_content():
-                    if b"content_block_start" in chunk or b"content_block_delta" in chunk:
-                        LOG.info("Claude instructions primed on conversation.")
-                        break
-            finally:
-                await resp.aclose()
-        except Exception as e:
-            LOG.warning("Claude instruction prime error (%s); continuing anyway.", e)
-
     async def _handle_server_json(self, raw: str) -> Optional[str]:
         try:
             msg = json.loads(raw)
@@ -887,7 +831,6 @@ class ClaudeVoiceBridge:
             conv_id = (conv_resp.json() or {}).get("uuid") or conv_id
             LOG.info("Claude conversation created: %s", conv_id)
             await self._approve_and_enable_mcp_tools(http, org, conv_id)
-            await self._prime_conversation(http, org, conv_id, timezone)
 
         params = urlencode(
             {
