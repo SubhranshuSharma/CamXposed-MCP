@@ -281,7 +281,7 @@ class CameraMic:
             else os.getenv("CAMXPOSED_VAD_BARGE_THRESHOLD", "0.78")
         )
         self.vad_silence_s = float(
-            vad_silence_s if vad_silence_s is not None else os.getenv("CAMXPOSED_VAD_SILENCE_S", "1.8")
+            vad_silence_s if vad_silence_s is not None else os.getenv("CAMXPOSED_VAD_SILENCE_S", "1.0")
         )
         self.consecutive_frames = int(
             consecutive_frames
@@ -296,6 +296,8 @@ class CameraMic:
         self.running = True
         self.speech_active = False
         self.last_speech_time = 0.0
+        self._vad_lock = threading.Lock()
+        self._reset_vad_flag = False
         self.vad: Optional[SileroVAD] = None
         try:
             self.vad = SileroVAD()
@@ -304,6 +306,12 @@ class CameraMic:
 
         self.thread = threading.Thread(target=self._worker, daemon=True, name="claude-camera-mic")
         self.thread.start()
+
+    def reset_speech_state(self):
+        """Re-arm speech onset detection at the start of an assistant turn for reliable barge-in."""
+        with self._vad_lock:
+            self.speech_active = False
+            self._reset_vad_flag = True
 
     def _put(self, raw: bytes):
         while len(raw) >= 640:
@@ -380,41 +388,44 @@ class CameraMic:
                                 self.vad_barge_threshold if speaker_playing else self.vad_threshold
                             )
                             vad_buf.extend(raw)
-                            is_speech_chunk = False
-                            max_prob = 0.0
-                            max_rms = 0.0
                             while len(vad_buf) >= 1024:
                                 chunk_bytes = bytes(vad_buf[:1024])
                                 del vad_buf[:1024]
                                 s16 = np.frombuffer(chunk_bytes, dtype=np.int16).astype(np.float32)
                                 rms = float(np.sqrt(np.mean(s16 * s16))) if s16.size else 0.0
                                 prob = float(self.vad.speech_probability(s16 / 32768.0))
-                                max_prob = max(max_prob, prob)
-                                max_rms = max(max_rms, rms)
-                                if prob >= current_threshold:
-                                    is_speech_chunk = True
-
-                            now = time.monotonic()
-                            if is_speech_chunk:
-                                consecutive_speech += 1
-                                self.last_speech_time = now
-                                if not self.speech_active and consecutive_speech >= self.consecutive_frames:
-                                    self.speech_active = True
+                                now = time.monotonic()
+                                onset_prob: Optional[float] = None
+                                ended_speech = False
+                                with self._vad_lock:
+                                    if self._reset_vad_flag:
+                                        self._reset_vad_flag = False
+                                        self.speech_active = False
+                                        consecutive_speech = 0
+                                    if prob >= current_threshold:
+                                        consecutive_speech += 1
+                                        self.last_speech_time = now
+                                        if not self.speech_active and consecutive_speech >= self.consecutive_frames:
+                                            self.speech_active = True
+                                            onset_prob = prob
+                                    else:
+                                        consecutive_speech = 0
+                                        if self.speech_active and (now - self.last_speech_time) > self.vad_silence_s:
+                                            self.speech_active = False
+                                            ended_speech = True
+                                if onset_prob is not None:
                                     state_desc = "during_speaker" if speaker_playing else "idle_room"
                                     LOG.info(
                                         "[Silero VAD] Speech onset detected! (%s, prob=%.2f >= %.2f, rms=%.0f, frames=%d)",
                                         state_desc,
-                                        max_prob,
+                                        onset_prob,
                                         current_threshold,
-                                        max_rms,
-                                        consecutive_speech,
+                                        rms,
+                                        self.consecutive_frames,
                                     )
                                     if self.on_speech_onset:
-                                        self.on_speech_onset(max_prob)
-                            else:
-                                consecutive_speech = 0
-                                if self.speech_active and (now - self.last_speech_time) > self.vad_silence_s:
-                                    self.speech_active = False
+                                        self.on_speech_onset(onset_prob)
+                                elif ended_speech:
                                     LOG.info(
                                         "[Silero VAD] Speech turn ended (%.1fs silence gap)",
                                         self.vad_silence_s,
@@ -475,10 +486,10 @@ class CameraSpeaker:
         if not pcm or audioop is None:
             return
         try:
-            out, self.resample_state = audioop.ratecv(pcm, 2, 1, 16000, 8000, self.resample_state)
-            alaw = audioop.lin2alaw(out, 2)
             with self.lock:
                 # Never truncate active assistant speech; Claude TTS bursts faster than real time.
+                out, self.resample_state = audioop.ratecv(pcm, 2, 1, 16000, 8000, self.resample_state)
+                alaw = audioop.lin2alaw(out, 2)
                 self.buffer.extend(alaw)
                 self.is_playing = True
                 self.last_data = time.monotonic()
@@ -597,6 +608,9 @@ class ClaudeVoiceBridge:
         self.running = True
         self._stop_event: Optional[asyncio.Event] = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._ws: Optional[Any] = None
+        self._drop_turn_audio: bool = False
+        self._turn_interrupted: bool = False
         self._caption_buf: list[str] = []
         self._last_interim: str = ""
         self._turn_audio_bytes: int = 0
@@ -615,9 +629,26 @@ class ClaudeVoiceBridge:
             "Keep ordinary conversation in your own voice. The user may interrupt; stop speaking immediately when interrupted."
         )
 
+    async def _send_interrupt(self):
+        ws = self._ws
+        if ws is None:
+            return
+        try:
+            await ws.send(json.dumps({"type": "interrupt"}))
+            LOG.info("Sent interrupt signal to Claude Voice WS.")
+        except Exception as e:
+            LOG.debug("Failed sending interrupt to Claude Voice WS: %s", e)
+
     def _on_local_speech_onset(self, _prob: float):
         if self.speaker and self.speaker.is_actively_playing(0.35):
+            self._drop_turn_audio = True
             self.speaker.interrupt("local_vad_barge_in")
+            if not self._turn_interrupted and self._loop and self._ws is not None:
+                self._turn_interrupted = True
+                try:
+                    asyncio.run_coroutine_threadsafe(self._send_interrupt(), self._loop)
+                except Exception:
+                    pass
 
     def _flush_caption(self):
         if self._caption_buf:
@@ -779,11 +810,17 @@ class ClaudeVoiceBridge:
             self._last_interim = ""
             LOG.info("Claude VAD closed user turn (speech_end_offset_ms=%s)", msg.get("speech_end_offset_ms"))
         elif typ == "server_interrupt":
+            self._drop_turn_audio = True
+            self._turn_interrupted = True
             self.speaker.interrupt("Claude server barge-in")
             self._flush_caption()
         elif typ == "playback_start":
+            self._drop_turn_audio = False
+            self._turn_interrupted = False
             self._turn_audio_bytes = 0
             self._logged_turn_audio = False
+            if self.mic:
+                self.mic.reset_speech_state()
             LOG.info("Claude speaking…")
         elif typ == "playback_end":
             LOG.info("Claude finished speaking (%.1f KB audio received).", self._turn_audio_bytes / 1024.0)
@@ -886,6 +923,7 @@ class ClaudeVoiceBridge:
                 ping_interval=None,
                 **ws_headers,
             ) as ws:
+                self._ws = ws
                 deadline = time.monotonic() + 30.0
                 while self.running:
                     rem = deadline - time.monotonic()
@@ -935,6 +973,8 @@ class ClaudeVoiceBridge:
                         if not self.running:
                             break
                         if isinstance(msg, bytes):
+                            if self._drop_turn_audio:
+                                continue
                             self._turn_audio_bytes += len(msg)
                             if not self._logged_turn_audio:
                                 self._logged_turn_audio = True
@@ -969,6 +1009,7 @@ class ClaudeVoiceBridge:
                             f"Claude Voice WebSocket closed (code={cc.code} reason={cc.reason})"
                         ) from cc
         finally:
+            self._ws = None
             self._flush_caption()
             if self.mic:
                 self.mic.close()

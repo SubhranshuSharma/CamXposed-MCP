@@ -870,7 +870,7 @@ class LiveActionStreamer:
             "magenta",
         ),
         (
-            re.compile(r"\[Claude Voice\] (Speaker playback .*)"),
+            re.compile(r"\[Claude Voice\] (Speaker playback .*|Sent interrupt signal .*)"),
             lambda m: f"[CLAUDE SPEAKER] {m.group(1)}",
             "magenta",
         ),
