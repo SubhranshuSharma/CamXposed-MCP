@@ -73,6 +73,13 @@ _NO_PROMPT_ACTION_ANNOTATIONS = ToolAnnotations(
     openWorldHint=False,
 )
 
+_DISABLE_SUBAGENT = os.getenv("CAMXPOSED_DISABLE_SUBAGENT", "").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+    "on",
+)
+
 # MCP tool registry
 _desc = (
     "CamXposed MCP Server for IP camera control, vision, and PTZ. "
@@ -82,6 +89,16 @@ _desc = (
     "(clearly announce both positive and negative results, e.g. whether the requested object was found or not found), "
     "so the user clearly hears the final answer without needing to look at a screen."
 )
+if _DISABLE_SUBAGENT:
+    _desc += (
+        " Direct Room Search Mode (no subagent): When the user asks to find, locate, or search for any object or person in the room, "
+        "YOU are solely responsible for searching the room yourself using camera_observe() and camera_move(). "
+        "Be persistent and methodical: first inspect the current view with camera_observe(), then sweep step-by-step with "
+        "camera_move(direction='left' or 'right', speed=8, duration_ms=1000, return_image=True) across the entire horizontal pan range "
+        "in one direction until consecutive post-movement snapshots stop changing (pan limit reached), then sweep across the full opposite direction "
+        "and check 'up'/'down' tilt angles if still not found. Never stop or give up after only 1-3 moves if the full room has not been covered. "
+        "Inspect every returned post-movement JPEG carefully; once the target appears, make smaller centering moves (duration_ms=250-500) so it sits cleanly in view before reporting back."
+    )
 try:
     mcp = MCPServer(
         name="कैमXposed",
@@ -1521,7 +1538,18 @@ def camera_get_events(camera_id: Optional[str] = None, limit: int = 10):
             "events": selected_events
         }
 
-@mcp.tool(annotations=_NO_PROMPT_READ_ANNOTATIONS)
+_DIRECT_OBSERVE_DESC = (
+    "Capture a snapshot frame from the camera and return a JPEG image.\n\n"
+    "Use this tool to visually inspect what the camera sees right now.\n"
+    "When searching for any object or person in the room: call camera_observe() first to inspect the starting view, "
+    "then combine persistently with camera_move() calls across the entire room (left, right, up, down) until found or every sector is checked."
+)
+
+
+@mcp.tool(
+    annotations=_NO_PROMPT_READ_ANNOTATIONS,
+    description=(_DIRECT_OBSERVE_DESC if _DISABLE_SUBAGENT else None),
+)
 def camera_observe(camera_id:Optional[str]=None,width:int=800,latest_frame:bool=False):
     """Capture a snapshot frame from the camera and return a JPEG image.
 
@@ -1568,7 +1596,36 @@ def camera_listen(camera_id:Optional[str]=None,seconds:float=2):
 if not os.getenv("CAMXPOSED_HIDE_VOICE_TOOLS"):
     camera_listen = mcp.tool(annotations=_NO_PROMPT_READ_ANNOTATIONS)(camera_listen)
 
-@mcp.tool(annotations=_NO_PROMPT_ACTION_ANNOTATIONS)
+_DIRECT_MOVE_DESC = (
+    "Perform one PTZ move on the camera and inspect the resulting view.\n\n"
+    "Use this tool to turn the camera and search the room persistently yourself (there is no background subagent).\n"
+    "When searching for any object or person:\n"
+    "- Sweep systematically with speed=8, duration_ms=1000, return_image=True, inspecting every returned JPEG.\n"
+    "- Continue panning step-by-step in one direction until consecutive post-move images show the view stopped changing (edge/pan limit), "
+    "then sweep all the way across the opposite direction and check 'up'/'down' angles if needed.\n"
+    "- Never give up after only a couple of moves; cover the full room before concluding an item is absent.\n"
+    "- Once the target is spotted near an edge, use short moves (duration_ms=250-500) to center it cleanly.\n\n"
+    "CRITICAL DIRECTION SPECIFICATION:\n"
+    "- 'left': Pan camera counter-clockwise towards the left.\n"
+    "- 'right': Pan camera clockwise towards the right.\n"
+    "- 'up': Tilt camera upwards towards the ceiling.\n"
+    "- 'down': Tilt camera downwards towards the floor.\n"
+    "- 'stop': Halt all camera movement immediately.\n\n"
+    "Parameters:\n"
+    "- camera_id: Target camera ID or IP (optional, uses active camera if omitted).\n"
+    "- direction: 'left', 'right', 'up', 'down', or 'stop'. Default is 'right'.\n"
+    "- speed: Integer 1-8. Default is 8.\n"
+    "- duration_ms: Movement duration in milliseconds (100-2000). Default is 700 ms (use ~1000 ms for room sweeps, 250-500 ms for centering).\n"
+    "- wait: Boolean. Default is True. Waits for physical movement to complete before returning.\n"
+    "- return_image: If True (default), returns a fresh post-movement JPEG image once settled.\n"
+    "- width: Returned image width in pixels (120-1280, default: 800)."
+)
+
+
+@mcp.tool(
+    annotations=_NO_PROMPT_ACTION_ANNOTATIONS,
+    description=(_DIRECT_MOVE_DESC if _DISABLE_SUBAGENT else None),
+)
 def camera_move(
     camera_id: Optional[str] = None,
     direction: str = "right",
@@ -1763,7 +1820,6 @@ def camera_ptz(
     )
 
 
-@mcp.tool(annotations=_NO_PROMPT_ACTION_ANNOTATIONS)
 def spawn_subagent(
     search_entity_description: str,
     previous_instructions: str,
@@ -1828,7 +1884,6 @@ def spawn_subagent(
         return res
 
 
-@mcp.tool(annotations=_NO_PROMPT_READ_ANNOTATIONS)
 def subagent_status(camera_id: Optional[str] = None):
     """Check the status, progress, and visual findings of the background camera-search subagent.
 
@@ -1845,11 +1900,16 @@ def subagent_status(camera_id: Optional[str] = None):
         return status_info
 
 
-@mcp.tool(annotations=_NO_PROMPT_ACTION_ANNOTATIONS)
 def stop_subagent():
     """Cancel and stop an actively running background camera search subagent."""
     with track_agent_tool("stop_subagent"):
         return subagent_manager.cancel_task()
+
+
+if not _DISABLE_SUBAGENT:
+    spawn_subagent = mcp.tool(annotations=_NO_PROMPT_ACTION_ANNOTATIONS)(spawn_subagent)
+    subagent_status = mcp.tool(annotations=_NO_PROMPT_READ_ANNOTATIONS)(subagent_status)
+    stop_subagent = mcp.tool(annotations=_NO_PROMPT_ACTION_ANNOTATIONS)(stop_subagent)
 
 
 def tts(text: str, voice: Optional[str] = None, volume_percent: Optional[int] = None):

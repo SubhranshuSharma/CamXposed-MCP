@@ -266,10 +266,12 @@ def child_parent_death_signal():
     return configure
 
 
-def start_server(port: int, hide_voice_tools: bool = False):
+def start_server(port: int, hide_voice_tools: bool = False, disable_subagent: bool = False):
     env = python_env()
     if hide_voice_tools:
         env["CAMXPOSED_HIDE_VOICE_TOOLS"] = "1"
+    if disable_subagent:
+        env["CAMXPOSED_DISABLE_SUBAGENT"] = "1"
     log = open(SERVER_LOG, "a", encoding="utf-8")
     command = [
         sys.executable, str(ROOT / "server.py"),
@@ -1008,6 +1010,13 @@ def main() -> int:
                         help="Firefox container name or ID (e.g. Default, userContextId=1) for claude.ai cookies.")
     parser.add_argument("--claude-model", default=os.getenv("CLAUDE_VOICE_MODEL", "claude-haiku-4-5-20251001"))
     parser.add_argument("--claude-language", default=os.getenv("CLAUDE_LANGUAGE", "en"))
+    parser.add_argument(
+        "--disable-subagent",
+        dest="disable_subagent",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Disable spawn_subagent/subagent tools and tune camera_move/observe for persistent direct search (default: enabled for Claude test mode).",
+    )
     parser.add_argument("--motion-cooldown", type=float, default=float(os.getenv("CAMXPOSED_MOTION_COOLDOWN_S", "4.0")),
                         help="Cooldown in seconds after camera movement to suppress false-positive motion alarms (default: 4.0)")
     default_verbose = os.getenv("CAMXPOSED_VERBOSE", "1").strip().lower() not in ("0", "false", "no", "off")
@@ -1090,6 +1099,11 @@ def main() -> int:
             say(f"! Account selection error: {e}; falling back to default discovery")
 
     hide_voice_tools = (mode == "live")
+    env_disable_subagent = os.getenv("CAMXPOSED_DISABLE_SUBAGENT", "").strip().lower() in ("1", "true", "yes", "on")
+    if args.disable_subagent is None:
+        disable_subagent = env_disable_subagent or (provider == "claude")
+    else:
+        disable_subagent = bool(args.disable_subagent)
     gateway_proc = None
     gateway_log = None
     bridge_proc = None
@@ -1104,7 +1118,7 @@ def main() -> int:
         # 1. Start MCP server and tunnel first when mode is 'mcp' or 'both' so external
         # clients (such as Claude Voice Mode) immediately see a healthy remote endpoint.
         if mode in ("mcp", "both"):
-            say(f"\n--- Starting CamXposed MCP Server (Hide voice tools: {hide_voice_tools}) ---")
+            say(f"\n--- Starting CamXposed MCP Server (Hide voice tools: {hide_voice_tools}, Disable subagent: {disable_subagent}) ---")
             port = None
             for candidate in range(PREFERRED_PORT, PREFERRED_PORT + PORT_SCAN_COUNT):
                 probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -1115,7 +1129,11 @@ def main() -> int:
                 finally:
                     probe.close()
                 say(f"Starting local MCP server at http://{HOST}:{candidate}/mcp ...")
-                server_proc, server_log = start_server(candidate, hide_voice_tools=hide_voice_tools)
+                server_proc, server_log = start_server(
+                    candidate,
+                    hide_voice_tools=hide_voice_tools,
+                    disable_subagent=disable_subagent,
+                )
                 if wait_for_server(server_proc, candidate):
                     port = candidate
                     break
