@@ -793,6 +793,92 @@ class LiveActionStreamer:
             lambda m: f"[ONVIF EVENT] {m.group(1)}",
             "yellow",
         ),
+        # Claude Native Voice Bridge
+        (
+            re.compile(r"\[Claude Voice\] (Opening RTSP microphone at .*)"),
+            lambda m: f"[CLAUDE MIC] {m.group(1)}",
+            "cyan",
+        ),
+        (
+            re.compile(r"\[Claude Voice\] (RTSP microphone active .*)"),
+            lambda m: f"[CLAUDE MIC] {m.group(1)}",
+            "green",
+        ),
+        (
+            re.compile(r"\[Claude Voice\] (Camera microphone receiving audio frames .*)"),
+            lambda m: f"[CLAUDE MIC] {m.group(1)}",
+            "green",
+        ),
+        (
+            re.compile(r"\[Claude Voice\] (Streaming 16kHz microphone PCM uplink.*)"),
+            lambda m: f"[CLAUDE MIC] {m.group(1)}",
+            "green",
+        ),
+        (
+            re.compile(r"\[Claude Voice\] (RTSP mic error: .*)"),
+            lambda m: f"[CLAUDE MIC] {m.group(1)}",
+            "red",
+        ),
+        (
+            re.compile(r"\[Claude Voice\] (Claude native Voice Mode connected.*)"),
+            lambda m: f"[CLAUDE LIVE] {m.group(1)}",
+            "green",
+        ),
+        (
+            re.compile(r"\[Claude Voice\] (Claude voice config: .*)"),
+            lambda m: f"[CLAUDE LIVE] {m.group(1)}",
+            "cyan",
+        ),
+        (
+            re.compile(r"\[Claude Voice\] (You \(interim\): .*)"),
+            lambda m: f"[CLAUDE STT] {m.group(1)}",
+            "cyan",
+        ),
+        (
+            re.compile(r"\[Claude Voice\] (Claude VAD closed user turn .*)"),
+            lambda m: f"[CLAUDE VAD] {m.group(1)}",
+            "cyan",
+        ),
+        (
+            re.compile(r"\[Claude Voice\] (Claude: .*)"),
+            lambda m: f"[CLAUDE REPLY] {m.group(1)}",
+            "green",
+        ),
+        (
+            re.compile(r"\[Claude Voice\] (Claude speaking.*)"),
+            lambda m: f"[CLAUDE VOICE] {m.group(1)}",
+            "green",
+        ),
+        (
+            re.compile(r"\[Claude Voice\] (Streaming Claude voice audio downlink.*)"),
+            lambda m: f"[CLAUDE VOICE] {m.group(1)}",
+            "green",
+        ),
+        (
+            re.compile(r"\[Claude Voice\] (Claude finished speaking.*)"),
+            lambda m: f"[CLAUDE VOICE] {m.group(1)}",
+            "green",
+        ),
+        (
+            re.compile(r"\[Claude Voice\] (Listening for voice.*)"),
+            lambda m: f"[CLAUDE VOICE] {m.group(1)}",
+            "cyan",
+        ),
+        (
+            re.compile(r"\[Claude Voice\] (Connected to camera speaker TCP .*)"),
+            lambda m: f"[CLAUDE SPEAKER] {m.group(1)}",
+            "magenta",
+        ),
+        (
+            re.compile(r"\[Claude Voice\] (Speaker playback .*)"),
+            lambda m: f"[CLAUDE SPEAKER] {m.group(1)}",
+            "magenta",
+        ),
+        (
+            re.compile(r"\[Claude Voice\] (Camera speaker unavailable.*|Speaker write failed:.*|Claude voice server error:.*|Claude Voice WebSocket.*)"),
+            lambda m: f"[CLAUDE WARN] {m.group(1)}",
+            "red",
+        ),
     ]
 
     COLORS = {
@@ -801,6 +887,7 @@ class LiveActionStreamer:
         "magenta": "\033[95m",
         "yellow": "\033[93m",
         "green": "\033[92m",
+        "red": "\033[91m",
         "reset": "\033[0m",
         "dim": "\033[2m",
     }
@@ -917,6 +1004,8 @@ def main() -> int:
                         help="Voice bridge provider: gemini, chatgpt, or claude (Claude.ai native Voice Mode).")
     parser.add_argument("--claude-firefox-profile", default=os.getenv("CAMXPOSED_CLAUDE_FIREFOX_PROFILE"),
                         help="Firefox profile containing the signed-in claude.ai cookies.")
+    parser.add_argument("--claude-container", default=os.getenv("CAMXPOSED_CLAUDE_CONTAINER"),
+                        help="Firefox container name or ID (e.g. Default, userContextId=1) for claude.ai cookies.")
     parser.add_argument("--claude-model", default=os.getenv("CLAUDE_VOICE_MODEL", "claude-haiku-4-5-20251001"))
     parser.add_argument("--claude-language", default=os.getenv("CLAUDE_LANGUAGE", "en"))
     parser.add_argument("--motion-cooldown", type=float, default=float(os.getenv("CAMXPOSED_MOTION_COOLDOWN_S", "4.0")),
@@ -1056,18 +1145,24 @@ def main() -> int:
                                                start_new_session=True, preexec_fn=child_parent_death_signal())
                 say(f"✓ Live Voice Bridge process running (logs: {bridge_log_path})")
             else:
+                import claude as claude_bridge
+                chosen_claude = claude_bridge.choose_firefox_session(
+                    args.claude_firefox_profile,
+                    args.claude_container,
+                )
                 claude_voice = args.voice if args.voice and args.voice != "cove" else os.getenv("CLAUDE_VOICE", "buttery")
                 say("\n--- Starting Claude Native Voice Mode Bridge ---")
                 say(f"Target Camera IP: {target_camera_ip}")
+                say(f"Claude Firefox:   {chosen_claude['profile'].name} ({chosen_claude['label']})")
                 say(f"Claude model:     {args.claude_model}")
                 say(f"Claude voice:     {claude_voice}")
                 say("Direct connection: Camera RTSP Mic -> Claude Voice Mode -> Camera TCP 28772 Speaker")
                 bridge_log_path = LOG_DIR / "claude_bridge.log"
                 bridge_log = open(bridge_log_path, "a", encoding="utf-8")
                 bridge_cmd = [sys.executable, str(ROOT / "claude.py"), "--camera-ip", target_camera_ip,
-                              "--voice", claude_voice, "--model", args.claude_model, "--language", args.claude_language]
-                if args.claude_firefox_profile:
-                    bridge_cmd.extend(["--firefox-profile", args.claude_firefox_profile])
+                              "--voice", claude_voice, "--model", args.claude_model, "--language", args.claude_language,
+                              "--firefox-profile", str(chosen_claude["profile"]),
+                              "--firefox-container", chosen_claude["container"] or "Default"]
                 env = python_env()
                 bridge_proc = subprocess.Popen(bridge_cmd, cwd=ROOT, env=env, stdout=bridge_log, stderr=subprocess.STDOUT,
                                                start_new_session=True, preexec_fn=child_parent_death_signal())

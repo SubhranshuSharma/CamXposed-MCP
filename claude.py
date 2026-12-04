@@ -21,13 +21,16 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 from urllib.parse import quote, urlencode
 
 import av
 from curl_cffi.requests import AsyncSession
+import numpy as np
 import websockets
 from websockets.exceptions import ConnectionClosed
+
+from live_voice_bridge import SileroVAD
 
 try:
     import audioop
@@ -180,9 +183,17 @@ def read_firefox_claude_cookies(profile: Path) -> tuple[list[dict], dict[str, st
     return cookie_list, cookies
 
 
-def choose_firefox_session(requested: Optional[str]) -> dict[str, Any]:
-    requested = (requested or os.getenv("CAMXPOSED_CLAUDE_FIREFOX_PROFILE", "")).strip()
-    container_filter = os.getenv("CAMXPOSED_CLAUDE_CONTAINER", "").strip()
+def choose_firefox_session(
+    requested_profile: Optional[str] = None,
+    requested_container: Optional[str] = None,
+) -> dict[str, Any]:
+    requested = (requested_profile or os.getenv("CAMXPOSED_CLAUDE_FIREFOX_PROFILE", "")).strip()
+    container_filter = (
+        requested_container
+        if requested_container is not None
+        else os.getenv("CAMXPOSED_CLAUDE_CONTAINER", "")
+    ).strip()
+
     usable: list[dict[str, Any]] = []
     if requested:
         p = Path(requested).expanduser()
@@ -195,15 +206,23 @@ def choose_firefox_session(requested: Optional[str]) -> dict[str, Any]:
                 usable.extend(read_firefox_claude_sessions(p))
             except Exception:
                 pass
+
     if container_filter:
-        filtered = [s for s in usable if s["container"] == container_filter or s["label"] == container_filter]
+        cf = container_filter.casefold()
+        filtered = [
+            s for s in usable
+            if s["container"].casefold() == cf or s["label"].casefold() == cf
+        ]
         if filtered:
             usable = filtered
+
     if not usable:
         raise RuntimeError(
             "No Firefox profile with a Claude session found. Sign in to claude.ai in Firefox first."
         )
-    if len(usable) == 1 or not sys.stdin.isatty():
+
+    # Never call input() when stdout or stdin is non-interactive (e.g. background subprocess log redirection).
+    if len(usable) == 1 or not (sys.stdin.isatty() and sys.stdout.isatty()):
         chosen = usable[0]
         LOG.info(
             "Using Firefox profile %s (container: %s)",
@@ -211,11 +230,18 @@ def choose_firefox_session(requested: Optional[str]) -> dict[str, Any]:
             chosen["label"],
         )
         return chosen
-    print("Claude.ai Firefox sessions:")
+
+    print("Claude.ai Firefox sessions:", flush=True)
     for i, s in enumerate(usable, 1):
-        print(f" [{i}] {s['profile'].name} ({s['label']})")
+        print(f" [{i}] {s['profile'].name} ({s['label']})", flush=True)
     choice = input(f"Select session [1-{len(usable)}] (default 1): ").strip()
-    return usable[int(choice) - 1] if choice.isdigit() and 1 <= int(choice) <= len(usable) else usable[0]
+    chosen = usable[int(choice) - 1] if choice.isdigit() and 1 <= int(choice) <= len(usable) else usable[0]
+    LOG.info(
+        "Selected Firefox profile %s (container: %s)",
+        chosen["profile"].name,
+        chosen["label"],
+    )
+    return chosen
 
 
 def camera_rtsp_url(ip: str) -> str:
@@ -228,12 +254,54 @@ def camera_rtsp_url(ip: str) -> str:
 
 
 class CameraMic:
-    """Continuously decode camera RTSP audio and queue 20 ms 16 kHz PCM16 frames."""
+    """Continuously decode camera RTSP audio, evaluate Silero VAD, and queue 20 ms 16 kHz PCM16 frames."""
 
-    def __init__(self, url: str):
+    def __init__(
+        self,
+        url: str,
+        on_speech_onset: Optional[Callable[[float], None]] = None,
+        on_speech_ended: Optional[Callable[[], None]] = None,
+        is_speaker_active_fn: Optional[Callable[[], bool]] = None,
+        vad_threshold: Optional[float] = None,
+        vad_barge_threshold: Optional[float] = None,
+        vad_silence_s: Optional[float] = None,
+        consecutive_frames: Optional[int] = None,
+        preamp_gain: Optional[float] = None,
+    ):
         self.url = url
+        self.on_speech_onset = on_speech_onset
+        self.on_speech_ended = on_speech_ended
+        self.is_speaker_active_fn = is_speaker_active_fn
+        self.vad_threshold = float(
+            vad_threshold if vad_threshold is not None else os.getenv("CAMXPOSED_VAD_THRESHOLD", "0.55")
+        )
+        self.vad_barge_threshold = float(
+            vad_barge_threshold
+            if vad_barge_threshold is not None
+            else os.getenv("CAMXPOSED_VAD_BARGE_THRESHOLD", "0.78")
+        )
+        self.vad_silence_s = float(
+            vad_silence_s if vad_silence_s is not None else os.getenv("CAMXPOSED_VAD_SILENCE_S", "1.8")
+        )
+        self.consecutive_frames = int(
+            consecutive_frames
+            if consecutive_frames is not None
+            else os.getenv("CAMXPOSED_VAD_CONSECUTIVE_FRAMES", "3")
+        )
+        self.preamp_gain = float(
+            preamp_gain if preamp_gain is not None else os.getenv("CAMXPOSED_CLAUDE_MIC_GAIN", "1.8")
+        )
+
         self.frames: queue.Queue[bytes] = queue.Queue(maxsize=160)
         self.running = True
+        self.speech_active = False
+        self.last_speech_time = 0.0
+        self.vad: Optional[SileroVAD] = None
+        try:
+            self.vad = SileroVAD()
+        except Exception as e:
+            LOG.warning("Silero VAD unavailable (%s); continuing without local VAD logs.", e)
+
         self.thread = threading.Thread(target=self._worker, daemon=True, name="claude-camera-mic")
         self.thread.start()
 
@@ -272,18 +340,88 @@ class CameraMic:
                     raise RuntimeError("RTSP stream has no audio track")
                 resampler = av.AudioResampler(format="s16", layout="mono", rate=16000)
                 pending = bytearray()
-                LOG.info("Camera microphone active: 16 kHz PCM16 mono.")
+                vad_buf = bytearray()
+                consecutive_speech = 0
+                logged_first_audio = False
+
+                LOG.info(
+                    "RTSP microphone active (16kHz PCM16, codec=%s, input_rate=%sHz). "
+                    "VAD knobs: idle_thresh=%.2f, barge_thresh=%.2f, min_frames=%d, preamp=%.1fx",
+                    getattr(stream.codec_context, "name", "?"),
+                    getattr(stream, "rate", "?"),
+                    self.vad_threshold,
+                    self.vad_barge_threshold,
+                    self.consecutive_frames,
+                    self.preamp_gain,
+                )
+
                 for frame in container.decode(stream):
                     if not self.running:
                         break
                     for out in resampler.resample(frame):
                         raw = out.to_ndarray().tobytes()
-                        if audioop is not None:
+                        if not raw:
+                            continue
+                        if self.preamp_gain != 1.0 and audioop is not None:
                             try:
-                                gain = float(os.getenv("CAMXPOSED_CLAUDE_MIC_GAIN", "1.8"))
-                                raw = audioop.mul(raw, 2, gain)
+                                raw = audioop.mul(raw, 2, self.preamp_gain)
                             except Exception:
                                 pass
+
+                        if not logged_first_audio:
+                            logged_first_audio = True
+                            samples0 = np.frombuffer(raw, dtype=np.int16).astype(np.float32)
+                            rms0 = float(np.sqrt(np.mean(samples0 * samples0))) if samples0.size else 0.0
+                            LOG.info("Camera microphone receiving audio frames (initial RMS=%.1f).", rms0)
+
+                        if self.vad is not None:
+                            speaker_playing = bool(self.is_speaker_active_fn and self.is_speaker_active_fn())
+                            current_threshold = (
+                                self.vad_barge_threshold if speaker_playing else self.vad_threshold
+                            )
+                            vad_buf.extend(raw)
+                            is_speech_chunk = False
+                            max_prob = 0.0
+                            max_rms = 0.0
+                            while len(vad_buf) >= 1024:
+                                chunk_bytes = bytes(vad_buf[:1024])
+                                del vad_buf[:1024]
+                                s16 = np.frombuffer(chunk_bytes, dtype=np.int16).astype(np.float32)
+                                rms = float(np.sqrt(np.mean(s16 * s16))) if s16.size else 0.0
+                                prob = float(self.vad.speech_probability(s16 / 32768.0))
+                                max_prob = max(max_prob, prob)
+                                max_rms = max(max_rms, rms)
+                                if prob >= current_threshold:
+                                    is_speech_chunk = True
+
+                            now = time.monotonic()
+                            if is_speech_chunk:
+                                consecutive_speech += 1
+                                self.last_speech_time = now
+                                if not self.speech_active and consecutive_speech >= self.consecutive_frames:
+                                    self.speech_active = True
+                                    state_desc = "during_speaker" if speaker_playing else "idle_room"
+                                    LOG.info(
+                                        "[Silero VAD] Speech onset detected! (%s, prob=%.2f >= %.2f, rms=%.0f, frames=%d)",
+                                        state_desc,
+                                        max_prob,
+                                        current_threshold,
+                                        max_rms,
+                                        consecutive_speech,
+                                    )
+                                    if self.on_speech_onset:
+                                        self.on_speech_onset(max_prob)
+                            else:
+                                consecutive_speech = 0
+                                if self.speech_active and (now - self.last_speech_time) > self.vad_silence_s:
+                                    self.speech_active = False
+                                    LOG.info(
+                                        "[Silero VAD] Speech turn ended (%.1fs silence gap)",
+                                        self.vad_silence_s,
+                                    )
+                                    if self.on_speech_ended:
+                                        self.on_speech_ended()
+
                         pending.extend(raw)
                         while len(pending) >= 640:
                             self._put(bytes(pending[:640]))
@@ -318,11 +456,20 @@ class CameraSpeaker:
         self.buffer = bytearray()
         self.sock: Optional[socket.socket] = None
         self.running = True
+        self.is_playing = False
         self.last_data = 0.0
+        self.last_sent_wall = 0.0
         self.resample_state = None
         self._last_warn_time = 0.0
         self.thread = threading.Thread(target=self._worker, daemon=True, name="claude-camera-speaker")
         self.thread.start()
+
+    def is_actively_playing(self, cooldown_s: float = 0.35) -> bool:
+        with self.lock:
+            if self.is_playing or len(self.buffer) > 0:
+                return True
+            last_sent = self.last_sent_wall
+        return (time.monotonic() - last_sent) < cooldown_s if last_sent > 0 else False
 
     def enqueue(self, pcm: bytes):
         if not pcm or audioop is None:
@@ -332,14 +479,17 @@ class CameraSpeaker:
             alaw = audioop.lin2alaw(out, 2)
             with self.lock:
                 self.buffer.extend(alaw)
-                if len(self.buffer) > 4000:
-                    del self.buffer[:-4000]
+                if len(self.buffer) > 8000:
+                    del self.buffer[:-8000]
+                self.is_playing = True
                 self.last_data = time.monotonic()
         except Exception as e:
             LOG.warning("Speaker conversion failed: %s", e)
 
     def interrupt(self, reason: str = "barge-in"):
         with self.lock:
+            had_activity = self.is_playing or bool(self.buffer) or (self.sock is not None)
+            self.is_playing = False
             self.buffer.clear()
             sock, self.sock = self.sock, None
         if sock:
@@ -351,6 +501,7 @@ class CameraSpeaker:
                 sock.close()
             except OSError:
                 pass
+        if had_activity:
             LOG.info("Speaker playback stopped (%s)", reason)
 
     def _connect(self) -> bool:
@@ -377,12 +528,16 @@ class CameraSpeaker:
                 if len(self.buffer) >= 160:
                     packet = bytes(self.buffer[:160])
                     del self.buffer[:160]
-                elif self.sock and not self.buffer and time.monotonic() - self.last_data > 0.5:
-                    s, self.sock = self.sock, None
-                    try:
-                        s.close()
-                    except Exception:
-                        pass
+                    self.is_playing = True
+                elif len(self.buffer) == 0:
+                    self.is_playing = False
+                    if self.sock and time.monotonic() - self.last_data > 0.5:
+                        s, self.sock = self.sock, None
+                        try:
+                            s.close()
+                        except Exception:
+                            pass
+                        LOG.info("Speaker playback idle; released TCP %d", SPEAKER_PORT)
             if packet:
                 with self.lock:
                     connected = self.sock is not None
@@ -397,6 +552,8 @@ class CameraSpeaker:
                 try:
                     if s:
                         s.sendall(packet)
+                        with self.lock:
+                            self.last_sent_wall = time.monotonic()
                         next_send = max(time.monotonic(), next_send + 0.020)
                 except OSError as e:
                     LOG.warning("Speaker write failed: %s", e)
@@ -439,6 +596,10 @@ class ClaudeVoiceBridge:
         self.running = True
         self._stop_event: Optional[asyncio.Event] = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._caption_buf: list[str] = []
+        self._last_interim: str = ""
+        self._turn_audio_bytes: int = 0
+        self._logged_turn_audio: bool = False
 
     @staticmethod
     def _instructions() -> str:
@@ -452,6 +613,17 @@ class ClaudeVoiceBridge:
             "Never claim an action succeeded unless the camera tool confirms it. If CamXposed tools are unavailable in this Claude conversation, say so clearly.\n"
             "Keep ordinary conversation in your own voice. The user may interrupt; stop speaking immediately when interrupted."
         )
+
+    def _on_local_speech_onset(self, _prob: float):
+        if self.speaker and self.speaker.is_actively_playing(0.35):
+            self.speaker.interrupt("local_vad_barge_in")
+
+    def _flush_caption(self):
+        if self._caption_buf:
+            text = "".join(self._caption_buf).strip()
+            self._caption_buf.clear()
+            if text:
+                LOG.info("Claude: %s", text)
 
     async def _prime_conversation(
         self,
@@ -489,6 +661,7 @@ class ClaudeVoiceBridge:
             try:
                 async for chunk in resp.aiter_content():
                     if b"content_block_start" in chunk or b"content_block_delta" in chunk:
+                        LOG.info("Claude instructions primed on conversation.")
                         break
             finally:
                 await resp.aclose()
@@ -503,26 +676,45 @@ class ClaudeVoiceBridge:
         typ = msg.get("type")
         if typ == "clock_sync_pong":
             return typ
-        if typ == "transcript_interim":
+        if typ == "voice_language_status":
+            LOG.info(
+                "Claude voice config: active_language=%s, requested=%s, status=%s",
+                msg.get("active_language"),
+                msg.get("requested_language"),
+                msg.get("status"),
+            )
+        elif typ == "transcript_interim":
             text = str(msg.get("text", "")).strip()
-            if text:
-                LOG.info("You: %s", text)
+            if text and text != self._last_interim:
+                self._last_interim = text
+                LOG.info("You (interim): %s", text)
+        elif typ == "user_input_end":
+            self._last_interim = ""
+            LOG.info("Claude VAD closed user turn (speech_end_offset_ms=%s)", msg.get("speech_end_offset_ms"))
         elif typ == "server_interrupt":
             self.speaker.interrupt("Claude server barge-in")
+            self._flush_caption()
         elif typ == "playback_start":
+            self._turn_audio_bytes = 0
+            self._logged_turn_audio = False
             LOG.info("Claude speaking…")
+        elif typ == "playback_end":
+            LOG.info("Claude finished speaking (%.1f KB audio received).", self._turn_audio_bytes / 1024.0)
         elif typ == "transcription_start":
-            LOG.info("Listening…")
+            LOG.info("Listening for voice…")
         elif typ == "error":
-            LOG.error("Claude voice error: %s", str(msg)[:400])
+            LOG.error("Claude voice server error: %s", str(msg)[:400])
         elif typ == "message_sse":
             ev = msg.get("event") or {}
-            if ev.get("type") == "content_block_delta":
+            ev_type = ev.get("type")
+            if ev_type == "content_block_delta":
                 d = (ev.get("data") or {}).get("delta") or {}
                 if d.get("type") == "text_delta" and d.get("text"):
-                    print(d["text"], end="", flush=True)
-            elif ev.get("type") == "message_stop":
-                print("", flush=True)
+                    self._caption_buf.append(d["text"])
+            elif ev_type == "message_stop":
+                self._flush_caption()
+        elif typ == "message_complete":
+            self._flush_caption()
         return typ
 
     async def run(self):
@@ -606,7 +798,6 @@ class ClaudeVoiceBridge:
                 ping_interval=None,
                 **ws_headers,
             ) as ws:
-                # Wait for session_server_initialized before sending audio
                 deadline = time.monotonic() + 30.0
                 while self.running:
                     rem = deadline - time.monotonic()
@@ -623,7 +814,11 @@ class ClaudeVoiceBridge:
                 await ws.send(json.dumps({"type": "tools_register", "data": {"tools": []}}))
                 LOG.info("Claude native Voice Mode connected (direct WebSocket, zero browser).")
 
-                self.mic = CameraMic(camera_rtsp_url(self.ip))
+                self.mic = CameraMic(
+                    camera_rtsp_url(self.ip),
+                    on_speech_onset=self._on_local_speech_onset,
+                    is_speaker_active_fn=lambda: self.speaker.is_actively_playing(0.35),
+                )
                 LOG.info("Camera RTSP mic -> Claude Voice -> camera speaker. Ctrl+C to stop.")
 
                 async def keepalive_loop():
@@ -638,9 +833,13 @@ class ClaudeVoiceBridge:
                             await ws.send(json.dumps({"type": "keep_alive"}))
 
                 async def mic_loop():
+                    uplink_started = False
                     while self.running:
                         chunk = await asyncio.to_thread(self.mic.read, 0.05)
                         if chunk:
+                            if not uplink_started:
+                                uplink_started = True
+                                LOG.info("Streaming 16kHz microphone PCM uplink to Claude Voice WS.")
                             await ws.send(chunk)
 
                 async def recv_loop():
@@ -648,6 +847,10 @@ class ClaudeVoiceBridge:
                         if not self.running:
                             break
                         if isinstance(msg, bytes):
+                            self._turn_audio_bytes += len(msg)
+                            if not self._logged_turn_audio:
+                                self._logged_turn_audio = True
+                                LOG.info("Streaming Claude voice audio downlink -> camera speaker.")
                             self.speaker.enqueue(msg)
                         else:
                             await self._handle_server_json(msg)
@@ -678,6 +881,7 @@ class ClaudeVoiceBridge:
                             f"Claude Voice WebSocket closed (code={cc.code} reason={cc.reason})"
                         ) from cc
         finally:
+            self._flush_caption()
             if self.mic:
                 self.mic.close()
             self.speaker.close()
@@ -698,13 +902,14 @@ def main():
     parser = argparse.ArgumentParser(description="CamXposed Claude native Voice Mode bridge (browserless)")
     parser.add_argument("--camera-ip", default=os.getenv("CAMXPOSED_CAMERA_IP"))
     parser.add_argument("--firefox-profile", default=None)
+    parser.add_argument("--firefox-container", default=None)
     parser.add_argument("--voice", default=DEFAULT_VOICE)
     parser.add_argument("--model", default=DEFAULT_MODEL)
     parser.add_argument("--language", default=DEFAULT_LANGUAGE)
     args = parser.parse_args()
     if not args.camera_ip:
         raise SystemExit("Pass --camera-ip or set CAMXPOSED_CAMERA_IP.")
-    session_info = choose_firefox_session(args.firefox_profile)
+    session_info = choose_firefox_session(args.firefox_profile, args.firefox_container)
     bridge = ClaudeVoiceBridge(args.camera_ip, session_info, args.voice, args.model, args.language)
 
     def stop(_sig, _frame):
