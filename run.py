@@ -44,7 +44,8 @@ REQUIRED_LIVE = {
     "aioice": "aioice",
     "onnxruntime": "onnxruntime",
     "google.genai": "google-genai",
-    "playwright": "playwright",
+    "curl_cffi": "curl_cffi",
+    "websockets": "websockets",
 }
 
 
@@ -898,20 +899,6 @@ class LiveActionStreamer:
             self._thread = None
 
 
-def ensure_claude_browser() -> None:
-    """Install Playwright Chromium once; Claude's voice socket must originate in a browser."""
-    cache = Path(os.getenv("PLAYWRIGHT_BROWSERS_PATH", str(Path.home() / ".cache" / "ms-playwright")))
-    if any(cache.glob("chromium-*")):
-        return
-    if is_termux():
-        raise RuntimeError(
-            "Claude native Voice Mode needs Playwright Chromium, unavailable in this Termux launcher. "
-            "Run the Claude bridge on a Linux host that can reach the camera LAN."
-        )
-    say("Installing Playwright Chromium for Claude's browser-origin voice socket...")
-    run_checked([sys.executable, "-m", "playwright", "install", "chromium"])
-
-
 def main() -> int:
     import argparse
     parser = argparse.ArgumentParser(description="CamXposed MCP Launcher with multi-provider native live voice bridges")
@@ -1069,7 +1056,6 @@ def main() -> int:
                                                start_new_session=True, preexec_fn=child_parent_death_signal())
                 say(f"✓ Live Voice Bridge process running (logs: {bridge_log_path})")
             else:
-                ensure_claude_browser()
                 claude_voice = args.voice if args.voice and args.voice != "cove" else os.getenv("CLAUDE_VOICE", "buttery")
                 say("\n--- Starting Claude Native Voice Mode Bridge ---")
                 say(f"Target Camera IP: {target_camera_ip}")

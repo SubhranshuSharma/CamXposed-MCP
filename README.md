@@ -176,37 +176,36 @@ The ngrok URL provides connectivity, not authentication. Share it only with trus
 
 ## Claude Native Voice Mode (Feature Branch)
 
-The feature branch includes a separate Claude.ai native Voice Mode bridge:
+The feature branch includes a separate browserless Claude.ai native Voice Mode bridge:
 
-- claude.py reads the signed-in Claude session cookies from a local Firefox profile, imports them into an isolated Playwright Chromium context, and opens the private bidirectional Voice Mode WebSocket from a real claude.ai page. Cookie values are never printed or written to the repository.
-- claude_voice_engine.js handles the browser-origin WebSocket, PCM16 microphone uplink, PCM16 assistant downlink, keep-alive, clock sync, transcripts, and server-side interruption.
+- claude.py reads the signed-in Claude session cookies from a local Firefox profile or container (safe even while Firefox is running), uses `curl_cffi` for TLS-impersonated REST calls, and connects directly to Claude's bidirectional Voice Mode WebSocket via `websockets` (zero browser/Playwright overhead). Cookie values are never printed or written to the repository.
 - Camera audio flows directly from the camera RTSP microphone to Claude and from Claude's voice output to the camera's Anyka TCP speaker on port 28772.
 - ChatGPT (live_voice_bridge.py) and Gemini (gemini.py) remain separate providers.
 
 ### Setup
 
 1. Sign in to https://claude.ai in Firefox on the machine running CamXposed.
-2. Install dependencies and the Playwright Chromium browser. The launcher installs Chromium on first Claude run; it can also be installed manually:
-   \`\`\`bash
-   python -m pip install -r requirements.txt
-   python -m playwright install chromium
-   \`\`\`
+2. Install dependencies (automatically checked/installed by `run.py` on launch):
+   ```bash
+   python3 -m pip install -r requirements.txt
+   ```
 3. Add the CamXposed MCP endpoint printed by run.py as a connector in Claude's settings. Claude can only use camera tools if that MCP connector is available in the Claude conversation.
 4. Start the bridge and MCP server:
-   \`\`\`bash
-   python run.py --provider claude --mode both
-   \`\`\`
+   ```bash
+   python3 run.py --provider claude --mode both
+   ```
 
-If multiple Firefox profiles contain Claude sessions, the bridge prompts for one. Override profile discovery with --claude-firefox-profile /path/to/profile or CAMXPOSED_CLAUDE_FIREFOX_PROFILE.
+If multiple Firefox profiles or containers contain Claude sessions, the bridge prompts for one. Override discovery with --claude-firefox-profile /path/to/profile, CAMXPOSED_CLAUDE_FIREFOX_PROFILE, or CAMXPOSED_CLAUDE_CONTAINER.
 
 Optional settings:
 - CLAUDE_VOICE_MODEL (default claude-haiku-4-5-20251001)
 - CLAUDE_VOICE (default buttery)
 - CLAUDE_LANGUAGE (default en)
 - CAMXPOSED_CLAUDE_MIC_GAIN (default 1.8)
+- CAMXPOSED_CLAUDE_USER_AGENT (override auto-detected Firefox User-Agent)
 - CAMXPOSED_RTSP_URL (override the camera RTSP URL)
 
-Claude's Voice Mode endpoint is private and undocumented. Authentication and Cloudflare checks can change; a Firefox cookie import may be refused if the browser session or Cloudflare clearance is stale. Refresh the Claude login in Firefox and retry. This browser bridge currently targets Linux; Playwright Chromium is not supported by the Termux launcher. The voice socket protocol is reverse-engineered and may change without notice.
+Claude's Voice Mode endpoint is private and undocumented. Authentication and Cloudflare checks can change; a Firefox cookie import may be refused if the browser session or Cloudflare clearance is stale. Refresh the Claude login in Firefox and retry. The voice socket protocol is reverse-engineered and may change without notice.
 
 
 ### Reverse-engineering references
