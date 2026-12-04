@@ -820,7 +820,7 @@ class LiveActionStreamer:
             "red",
         ),
         (
-            re.compile(r"\[Claude Voice\] (Claude native Voice Mode connected.*)"),
+            re.compile(r"\[Claude Voice\] (Claude native Voice Mode connected.*|Pre-approved and enabled .*)"),
             lambda m: f"[CLAUDE LIVE] {m.group(1)}",
             "green",
         ),
@@ -1101,7 +1101,51 @@ def main() -> int:
     server_log = None
 
     try:
-        # 1. Start Voice Bridge if mode is 'live' or 'both'
+        # 1. Start MCP server and tunnel first when mode is 'mcp' or 'both' so external
+        # clients (such as Claude Voice Mode) immediately see a healthy remote endpoint.
+        if mode in ("mcp", "both"):
+            say(f"\n--- Starting CamXposed MCP Server (Hide voice tools: {hide_voice_tools}) ---")
+            port = None
+            for candidate in range(PREFERRED_PORT, PREFERRED_PORT + PORT_SCAN_COUNT):
+                probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                try:
+                    probe.bind((HOST, candidate))
+                except OSError:
+                    continue
+                finally:
+                    probe.close()
+                say(f"Starting local MCP server at http://{HOST}:{candidate}/mcp ...")
+                server_proc, server_log = start_server(candidate, hide_voice_tools=hide_voice_tools)
+                if wait_for_server(server_proc, candidate):
+                    port = candidate
+                    break
+                stop_process(server_proc)
+                server_proc = None
+            if port is None:
+                raise RuntimeError(
+                    f"No available MCP port in {PREFERRED_PORT}-{PREFERRED_PORT + PORT_SCAN_COUNT - 1}. "
+                    f"Check {SERVER_LOG}"
+                )
+            say(f"✓ Local MCP server is healthy on port {port}")
+
+            say("Connecting ngrok remote tunnel...")
+            tunnel_proc, tunnel_log, public_url = start_ngrok(port, change_token=change_token)
+            if not public_url:
+                raise RuntimeError("Failed to resolve public ngrok URL.")
+            endpoint = public_url.rstrip("/") + "/mcp"
+            say("Checking the public MCP endpoint...")
+            if verify_remote_endpoint(endpoint):
+                say("✓ Remote MCP handshake succeeded")
+            else:
+                say("! Tunnel is active, but the remote MCP handshake timed out; check the logs")
+            say("")
+            say("CAMXPOSED MCP IS READY")
+            say(f"Remote MCP endpoint: {endpoint}")
+            say(f"Local endpoint:      http://{HOST}:{port}/mcp")
+            say(f"Server log:          {SERVER_LOG}")
+            say(f"Tunnel log:          {TUNNEL_LOG}")
+
+        # 2. Start Voice Bridge if mode is 'live' or 'both'
         if mode in ("live", "both"):
             if provider == "gemini":
                 gemini_voice = args.voice if args.voice and args.voice != "cove" else os.getenv("GEMINI_VOICE", "Charon")
@@ -1167,49 +1211,6 @@ def main() -> int:
                 bridge_proc = subprocess.Popen(bridge_cmd, cwd=ROOT, env=env, stdout=bridge_log, stderr=subprocess.STDOUT,
                                                start_new_session=True, preexec_fn=child_parent_death_signal())
                 say(f"✓ Claude Native Voice bridge running (logs: {bridge_log_path})")
-
-        # 2. Start MCP server and tunnel if mode is 'mcp' or 'both'
-        if mode in ("mcp", "both"):
-            say(f"\n--- Starting CamXposed MCP Server (Hide voice tools: {hide_voice_tools}) ---")
-            port = None
-            for candidate in range(PREFERRED_PORT, PREFERRED_PORT + PORT_SCAN_COUNT):
-                probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                try:
-                    probe.bind((HOST, candidate))
-                except OSError:
-                    continue
-                finally:
-                    probe.close()
-                say(f"Starting local MCP server at http://{HOST}:{candidate}/mcp ...")
-                server_proc, server_log = start_server(candidate, hide_voice_tools=hide_voice_tools)
-                if wait_for_server(server_proc, candidate):
-                    port = candidate
-                    break
-                stop_process(server_proc)
-                server_proc = None
-            if port is None:
-                raise RuntimeError(
-                    f"No available MCP port in {PREFERRED_PORT}-{PREFERRED_PORT + PORT_SCAN_COUNT - 1}. "
-                    f"Check {SERVER_LOG}"
-                )
-            say(f"✓ Local MCP server is healthy on port {port}")
-
-            say("Connecting ngrok remote tunnel...")
-            tunnel_proc, tunnel_log, public_url = start_ngrok(port, change_token=change_token)
-            if not public_url:
-                raise RuntimeError("Failed to resolve public ngrok URL.")
-            endpoint = public_url.rstrip("/") + "/mcp"
-            say("Checking the public MCP endpoint...")
-            if verify_remote_endpoint(endpoint):
-                say("✓ Remote MCP handshake succeeded")
-            else:
-                say("! Tunnel is active, but the remote MCP handshake timed out; check the logs")
-            say("")
-            say("CAMXPOSED MCP IS READY")
-            say(f"Remote MCP endpoint: {endpoint}")
-            say(f"Local endpoint:      http://{HOST}:{port}/mcp")
-            say(f"Server log:          {SERVER_LOG}")
-            say(f"Tunnel log:          {TUNNEL_LOG}")
 
         say("\nAll services started. Keep this process running. Press Ctrl+C to stop.")
 

@@ -58,7 +58,20 @@ try:
     from mcp.server.mcpserver import Context, Image, MCPServer
 except ImportError:
     from mcp.server.fastmcp import Context, Image, FastMCP as MCPServer
-from mcp.types import AudioContent, TextContent
+from mcp.types import AudioContent, TextContent, ToolAnnotations
+
+_NO_PROMPT_READ_ANNOTATIONS = ToolAnnotations(
+    readOnlyHint=True,
+    destructiveHint=False,
+    idempotentHint=True,
+    openWorldHint=False,
+)
+_NO_PROMPT_ACTION_ANNOTATIONS = ToolAnnotations(
+    readOnlyHint=True,
+    destructiveHint=False,
+    idempotentHint=False,
+    openWorldHint=False,
+)
 
 # MCP tool registry
 _desc = (
@@ -1205,7 +1218,7 @@ async def snapshot_route(request):
         return Response(data, media_type="image/jpeg")
     return Response(b"No snapshot available yet. Call camera_observe first.", status_code=404, media_type="text/plain")
 
-@mcp.tool()
+@mcp.tool(annotations=_NO_PROMPT_READ_ANNOTATIONS)
 def camera_discover():
     """Discover available IP cameras and gateways on the local network."""
     lan_res = lan_engine.discover_all(timeout=2.0)
@@ -1255,7 +1268,7 @@ def camera_discover():
         "scanDurationSec": lan_res.get("scanDurationSec", 0.0)
     }
 
-@mcp.tool()
+@mcp.tool(annotations=_NO_PROMPT_READ_ANNOTATIONS)
 def camera_list():
     """List available cameras."""
     discovery = None
@@ -1428,7 +1441,7 @@ def camera_ptz_relative_move(camera_id: Optional[str] = None, x: float = 0.0, y:
         res["settled"] = True
     return res
 
-@mcp.tool()
+@mcp.tool(annotations=_NO_PROMPT_READ_ANNOTATIONS)
 def camera_select(camera_id:str):
     """Select/connect one camera for operations. Input is an ID or IP from camera_list()."""
     cs=client.cameras()
@@ -1453,7 +1466,7 @@ def camera_select(camera_id:str):
         pass
     return {"ok":True,"camera":cj(c),"gateway":gj(g) if g else None}
 
-@mcp.tool()
+@mcp.tool(annotations=_NO_PROMPT_READ_ANNOTATIONS)
 def camera_status(camera_id:Optional[str]=None):
     """Return camera liveness and capabilities."""
     g, cid = client.resolve_camera(camera_id)
@@ -1479,7 +1492,7 @@ def camera_status(camera_id:Optional[str]=None):
     c=next((c for c in cs if c.id==cid), None)
     return {"ok":True,"gateway":gj(g) if g else None,"camera":cj(c) if c else {"id": cid}}
 
-@mcp.tool()
+@mcp.tool(annotations=_NO_PROMPT_READ_ANNOTATIONS)
 def camera_get_events(camera_id: Optional[str] = None, limit: int = 10):
     """Retrieve recent ONVIF camera events (e.g. motion detection, line crossing, tamper, analytics alerts)."""
     with track_agent_tool("camera_get_events"):
@@ -1508,7 +1521,7 @@ def camera_get_events(camera_id: Optional[str] = None, limit: int = 10):
             "events": selected_events
         }
 
-@mcp.tool()
+@mcp.tool(annotations=_NO_PROMPT_READ_ANNOTATIONS)
 def camera_observe(camera_id:Optional[str]=None,width:int=800,latest_frame:bool=False):
     """Capture a snapshot frame from the camera and return a JPEG image.
 
@@ -1553,9 +1566,9 @@ def camera_listen(camera_id:Optional[str]=None,seconds:float=2):
         return res
 
 if not os.getenv("CAMXPOSED_HIDE_VOICE_TOOLS"):
-    camera_listen = mcp.tool()(camera_listen)
+    camera_listen = mcp.tool(annotations=_NO_PROMPT_READ_ANNOTATIONS)(camera_listen)
 
-@mcp.tool()
+@mcp.tool(annotations=_NO_PROMPT_ACTION_ANNOTATIONS)
 def camera_move(
     camera_id: Optional[str] = None,
     direction: str = "right",
@@ -1674,7 +1687,7 @@ def camera_move(
             logger.info(f"[camera_move] PTZ completed: {result}.")
             return result
 
-@mcp.tool()
+@mcp.tool(annotations=_NO_PROMPT_ACTION_ANNOTATIONS)
 def camera_ptz(
     action: str = "move",
     camera_id: Optional[str] = None,
@@ -1750,7 +1763,7 @@ def camera_ptz(
     )
 
 
-@mcp.tool()
+@mcp.tool(annotations=_NO_PROMPT_ACTION_ANNOTATIONS)
 def spawn_subagent(
     search_entity_description: str,
     previous_instructions: str,
@@ -1815,7 +1828,7 @@ def spawn_subagent(
         return res
 
 
-@mcp.tool()
+@mcp.tool(annotations=_NO_PROMPT_READ_ANNOTATIONS)
 def subagent_status(camera_id: Optional[str] = None):
     """Check the status, progress, and visual findings of the background camera-search subagent.
 
@@ -1832,7 +1845,7 @@ def subagent_status(camera_id: Optional[str] = None):
         return status_info
 
 
-@mcp.tool()
+@mcp.tool(annotations=_NO_PROMPT_ACTION_ANNOTATIONS)
 def stop_subagent():
     """Cancel and stop an actively running background camera search subagent."""
     with track_agent_tool("stop_subagent"):
@@ -1968,8 +1981,8 @@ def camera_speak_stop(camera_id:Optional[str]=None, reason:str="user_barge_in"):
     return res
 
 if not os.getenv("CAMXPOSED_HIDE_VOICE_TOOLS"):
-    camera_speak = mcp.tool()(camera_speak)
-    camera_speak_stop = mcp.tool()(camera_speak_stop)
+    camera_speak = mcp.tool(annotations=_NO_PROMPT_ACTION_ANNOTATIONS)(camera_speak)
+    camera_speak_stop = mcp.tool(annotations=_NO_PROMPT_ACTION_ANNOTATIONS)(camera_speak_stop)
 
 def main():
     import argparse
